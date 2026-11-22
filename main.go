@@ -1,0 +1,385 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"gioui.org/app"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/unit"
+	"gioui.org/widget/material"
+)
+
+// プロジェクトの置き場所の既定値（ユーザーフォルダの下）。設定画面・INI で変えられる
+var defaultRoot = func() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		h = "."
+	}
+	return filepath.Join(h, "LoRAStudio", "projects")
+}()
+
+var pageNames = []string{"ホーム", "環境チェック", "マスター・特徴", "除外ルール", "衣装・生成設定", "生成と判定", "目視選別", "学習", "完了", "設定"}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-install-tagger" {
+		err := NewTaggerEnv().Install(func(s string) { fmt.Println(s) })
+		if err != nil {
+			fmt.Println("失敗:", err)
+			os.Exit(1)
+		}
+		fmt.Println("導入完了")
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-selftest" {
+		os.Exit(selfTest(os.Args[2:]))
+	}
+	go func() {
+		set := LoadSettings()
+		SetLang(set.Lang)
+		pathDefaults = PathDefaults{ComfyURL: set.ComfyURL, ComfyDir: set.ComfyDir, AiToolkit: set.AiToolkit}
+		w := new(app.Window)
+		w.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")), app.Size(unit.Dp(1280), unit.Dp(860)))
+		a := &App{win: w, th: newTheme(), root: set.Root, tagger: NewTaggerEnv(), set: set,
+			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}}
+		a.list.Axis = layout.Vertical
+		a.applyAppearance()
+		if v := os.Getenv("LORASTUDIO_PAGE"); v != "" {
+			a.page = atoiDef(v, 0)
+		}
+		if set.OpenLast && set.LastProject != "" {
+			if ws, err := OpenWorkspace(filepath.Join(set.Root, set.LastProject)); err == nil {
+				a.ws = ws
+				a.page = 2
+			}
+		}
+		if err := a.run(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}()
+	app.Main()
+}
+
+// 表示モード・文字サイズ・言語を、画面に反映する
+func (a *App) applyAppearance() {
+	a.pal = resolvePalette(a.set.Theme)
+	colBG, colCard, colBorder = a.pal.BG, a.pal.Card, a.pal.Border
+	a.th.Palette.Bg, a.th.Palette.Fg = a.pal.Card, a.pal.Fg
+	a.th.TextSize = unit.Sp(a.set.TextSize)
+	SetLang(a.set.Lang)
+	a.win.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")))
+	a.invalidate()
+}
+
+func (a *App) saveSettings() {
+	if a.ws != nil {
+		a.set.LastProject = a.ws.P.Name
+	}
+	a.set.Root = a.root
+	if p := a.envP; p != nil && a.ws == nil {
+		a.set.ComfyURL, a.set.ComfyDir, a.set.AiToolkit = p.ComfyURL, p.ComfyDir, p.AiToolkit
+	} else if a.ws != nil {
+		a.set.ComfyURL, a.set.ComfyDir, a.set.AiToolkit = a.ws.P.ComfyURL, a.ws.P.ComfyDir, a.ws.P.AiToolkit
+	}
+	if err := a.set.Save(); err != nil {
+		a.setStatus("エラー: %v", err)
+	}
+}
+
+// 画面の位置と大きさを、1秒ごとに見て、変わっていれば保存する
+func (a *App) watchWindow() {
+	if a.hwnd == 0 {
+		return
+	}
+	// 起動直後は、Gio が自分で大きさを決めるため、少し待ってから保存した位置を当てる
+	if !a.placeDone {
+		if time.Since(a.hwndAt) > 700*time.Millisecond {
+			if a.set.RememberWin && a.set.Win.Valid {
+				setPlacement(a.hwnd, a.set.Win)
+			}
+			a.lastPlace = a.set.Win
+			a.placeDone = true
+		}
+		return
+	}
+	if !a.set.RememberWin {
+		return
+	}
+	if p, ok := getPlacement(a.hwnd); ok && p != a.lastPlace {
+		a.lastPlace = p
+		a.set.Win = p
+		_ = a.set.Save()
+	}
+}
+
+func (a *App) run() error {
+	var ops op.Ops
+	tick := time.NewTicker(1 * time.Second)
+	defer tick.Stop()
+	go func() {
+		n := 0
+		for range tick.C {
+			n++
+			a.watchWindow()
+			if n%5 == 0 && a.set.Theme == "system" && resolvePalette("system").Dark != a.pal.Dark {
+				a.applyAppearance()
+			}
+			a.win.Invalidate() // 進捗の表示を更新
+		}
+	}()
+	a.startEnvCheck()
+	for {
+		switch e := a.win.Event().(type) {
+		case app.Win32ViewEvent:
+			if e.HWND != 0 {
+				a.hwnd = e.HWND
+				dbg("viewevent %v valid=%v onscreen=%v", e.HWND, a.set.Win.Valid, onScreen(a.set.Win))
+				a.hwndAt = time.Now()
+			}
+		case app.DestroyEvent:
+			if a.ws != nil {
+				_ = a.ws.Save()
+			}
+			a.saveSettings()
+			return e.Err
+		case app.FrameEvent:
+			gtx := app.NewContext(&ops, e)
+			a.layoutRoot(gtx)
+			e.Frame(gtx.Ops)
+		}
+	}
+}
+
+func (a *App) layoutRoot(gtx C) D {
+	fill(gtx, colBG, gtx.Constraints.Max)
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(a.stepper),
+		layout.Flexed(1, func(gtx C) D {
+			return layout.Flex{}.Layout(gtx,
+				layout.Rigid(a.sidebar),
+				layout.Flexed(1, a.content),
+			)
+		}),
+		layout.Rigid(a.statusBar),
+	)
+}
+
+// 画面の上部: 段階の進み具合
+func (a *App) stepper(gtx C) D {
+	done, cur := a.stageStatus()
+	return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+		var kids []layout.FlexChild
+		for i, n := range stageNames {
+			i, n := i, n
+			kids = append(kids, layout.Flexed(1, func(gtx C) D {
+				c := colGray
+				prefix := "○ "
+				if done[i] {
+					c, prefix = colOK, "✓ "
+				}
+				if i == cur {
+					c, prefix = colAccent, "▶ "
+				}
+				return layout.Inset{Right: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+					macro := op.Record(gtx.Ops)
+					d := layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5)}.Layout(gtx, func(gtx C) D {
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+						return layout.Center.Layout(gtx, func(gtx C) D {
+							l := trBody2(a.th, prefix+T(n))
+							l.Color = colWhite
+							return l.Layout(gtx)
+						})
+					})
+					call := macro.Stop()
+					fill(gtx, c, d.Size)
+					call.Add(gtx.Ops)
+					return d
+				})
+			}))
+		}
+		return layout.Flex{}.Layout(gtx, kids...)
+	})
+}
+
+func (a *App) sidebar(gtx C) D {
+	gtx.Constraints.Min.X = gtx.Dp(unit.Dp(170))
+	gtx.Constraints.Max.X = gtx.Dp(unit.Dp(170))
+	var kids []layout.FlexChild
+	for i, n := range pageNames {
+		i, n := i, n
+		for a.navBtns[i].Clicked(gtx) {
+			if a.ws != nil || i <= 1 || i == 9 {
+				a.page = i
+			}
+		}
+		kids = append(kids, layout.Rigid(func(gtx C) D {
+			b := material.Button(a.th, &a.navBtns[i], T(n))
+			if i != a.page {
+				b.Background = colGray
+			}
+			return layout.Inset{Bottom: unit.Dp(4), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+				gtx.Constraints.Min.X = gtx.Constraints.Max.X
+				return b.Layout(gtx)
+			})
+		}))
+	}
+	// 常に表示: 合格枚数・ComfyUI・プロジェクト
+	kids = append(kids, layout.Rigid(vgap(10)), layout.Rigid(func(gtx C) D {
+		return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(6)}.Layout(gtx, func(gtx C) D {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx C) D { return a.alwaysInfo(gtx) }),
+			)
+		})
+	}))
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+}
+
+func (a *App) alwaysInfo(gtx C) D {
+	var kids []layout.FlexChild
+	if a.ws != nil {
+		acc, _, _, rev, _ := a.ws.Counts()
+		kids = append(kids,
+			layout.Rigid(trBody2(a.th, Tf("キャラ: %s", a.ws.P.Name)).Layout),
+			layout.Rigid(trBody2(a.th, Tf("トリガー: %s", a.ws.P.Trigger)).Layout),
+			layout.Rigid(trBody2(a.th, Tf("合格 %d / %d", acc, a.ws.P.Target)).Layout),
+		)
+		if rev > 0 {
+			kids = append(kids, layout.Rigid(a.colored(Tf("要確認 %d 枚", rev), colWarn)))
+		}
+		c := NewComfy(a.ws.P.ComfyURL)
+		_ = c
+	}
+	a.mu.Lock()
+	ok := a.comfyOK
+	a.mu.Unlock()
+	if ok {
+		kids = append(kids, layout.Rigid(a.colored("ComfyUI: 接続中", colOK)))
+	} else {
+		kids = append(kids, layout.Rigid(a.colored("ComfyUI: 未接続", colErr)))
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+}
+
+func (a *App) statusBar(gtx C) D {
+	a.mu.Lock()
+	s := a.status
+	a.mu.Unlock()
+	var logs []string
+	if a.ws != nil {
+		a.ws.mu.Lock()
+		n := len(a.ws.S.Log)
+		if n > 3 {
+			logs = append(logs, a.ws.S.Log[n-3:]...)
+		} else {
+			logs = append(logs, a.ws.S.Log...)
+		}
+		a.ws.mu.Unlock()
+	}
+	return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
+		var kids []layout.FlexChild
+		if s != "" {
+			kids = append(kids, layout.Rigid(trBody2(a.th, s).Layout))
+		}
+		for _, l := range logs {
+			l := l
+			kids = append(kids, layout.Rigid(func(gtx C) D {
+				c := trCaption(a.th, l)
+				if len(l) > 9 && (contains(l, "エラー") || contains(l, "失敗")) {
+					c.Color = colErr
+				}
+				return c.Layout(gtx)
+			}))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+	})
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+// 各段階が終わったか／今どこか
+func (a *App) stageStatus() (done [8]bool, cur int) {
+	if a.ws == nil {
+		return done, 0
+	}
+	w := a.ws
+	acc, _, _, _, _ := w.Counts()
+	w.mu.Lock()
+	has1, has2, analyzed := false, false, false
+	for _, im := range w.S.Images {
+		if im.Stage == 1 {
+			has1 = true
+		} else {
+			has2 = true
+		}
+		if im.Tags != nil && im.Stage == 2 {
+			analyzed = true
+		}
+	}
+	w.mu.Unlock()
+	done[0] = w.P.Master != ""
+	done[1] = has1 || w.P.BaseLora != ""
+	done[2] = w.P.BaseLora != ""
+	done[3] = has2
+	done[4] = analyzed
+	done[5] = acc >= w.P.Target
+	done[6] = w.S.Stage == "done"
+	done[7] = w.S.Stage == "done"
+	for i := range done {
+		if !done[i] {
+			return done, i
+		}
+	}
+	return done, 7
+}
+
+func (a *App) content(gtx C) D {
+	return layout.UniformInset(unit.Dp(8)).Layout(gtx, func(gtx C) D {
+		var items []layout.Widget
+		switch a.page {
+		case 0:
+			items = a.pageHome(gtx)
+		case 1:
+			items = a.pageEnv(gtx)
+		case 2:
+			items = a.pageMaster(gtx)
+		case 3:
+			items = a.pageRules(gtx)
+		case 4:
+			items = a.pageOutfits(gtx)
+		case 5:
+			items = a.pageGen(gtx)
+		case 6:
+			return a.pageReview(gtx)
+		case 7:
+			items = a.pageTrain(gtx)
+		case 8:
+			items = a.pageDone(gtx)
+		case 9:
+			items = a.pageSettings(gtx)
+		}
+		return material.List(a.th, &a.list).Layout(gtx, len(items), func(gtx C, i int) D { return items[i](gtx) })
+	})
+}
+
+func dbg(format string, a ...any) {
+	if os.Getenv("LORASTUDIO_DEBUG") == "" {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(os.TempDir(), "lorastudio_debug.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err == nil {
+		fmt.Fprintf(f, format+"\n", a...)
+		f.Close()
+	}
+}

@@ -1,0 +1,629 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------- 長い処理の進捗（画面が読む） ----------
+
+type Task struct {
+	mu      sync.Mutex
+	Name    string
+	Done    int
+	Total   int
+	Msg     string
+	Err     string
+	Running bool
+	cancel  bool
+	Started time.Time
+	Thumbs  []string // 直近の画像
+}
+
+func (t *Task) Start(name string, total int) {
+	t.mu.Lock()
+	t.Name, t.Total, t.Done, t.Msg, t.Err, t.Running, t.cancel = name, total, 0, "", "", true, false
+	t.Started = time.Now()
+	t.Thumbs = nil
+	t.mu.Unlock()
+}
+func (t *Task) Set(done, total int, msg string) {
+	t.mu.Lock()
+	t.Done, t.Total, t.Msg = done, total, msg
+	t.mu.Unlock()
+}
+func (t *Task) Finish(err error) {
+	t.mu.Lock()
+	t.Running = false
+	if err != nil {
+		t.Err = err.Error()
+	}
+	t.mu.Unlock()
+}
+func (t *Task) Cancelled() bool { t.mu.Lock(); defer t.mu.Unlock(); return t.cancel }
+func (t *Task) Cancel()         { t.mu.Lock(); t.cancel = true; t.mu.Unlock() }
+func (t *Task) Snap() (name string, done, total int, msg, errs string, running bool, eta time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Done > 0 && t.Total > t.Done {
+		per := time.Since(t.Started) / time.Duration(t.Done)
+		eta = per * time.Duration(t.Total-t.Done)
+	}
+	return t.Name, t.Done, t.Total, t.Msg, t.Err, t.Running, eta
+}
+func (t *Task) AddThumb(p string) {
+	t.mu.Lock()
+	t.Thumbs = append(t.Thumbs, p)
+	if len(t.Thumbs) > 6 {
+		t.Thumbs = t.Thumbs[len(t.Thumbs)-6:]
+	}
+	t.mu.Unlock()
+}
+
+// ---------- マスター ----------
+
+func (w *Workspace) SetMaster(src string) (MasterInfo, error) {
+	cp, err := ExtractPrompt(src)
+	if err != nil {
+		return MasterInfo{}, err
+	}
+	dst := w.path("master", filepath.Base(src))
+	if err := copyFile(src, dst); err != nil {
+		return MasterInfo{}, err
+	}
+	b, _ := json.MarshalIndent(cp, "", " ")
+	_ = os.WriteFile(w.path("master", "workflow.json"), b, 0o644)
+	mi := ReadMasterInfo(cp, w.P.Nodes)
+	w.P.Master = filepath.Base(src)
+	w.P.Style = firstNonEmpty(mi.Style, w.P.Style)
+	w.P.Negative = mi.Negative
+	w.P.Gen.Checkpoint = mi.Checkpoint
+	if mi.Steps > 0 {
+		w.P.Gen.Steps = mi.Steps
+	}
+	if mi.CFG > 0 {
+		w.P.Gen.CFG = mi.CFG
+	}
+	w.P.Gen.Loras = mi.Loras
+	w.P.Features = splitFeatures(mi.Features, w.P.Features)
+	return mi, nil
+}
+
+func firstNonEmpty(a ...string) string {
+	for _, s := range a {
+		if strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+var (
+	hairTagRe = regexp.MustCompile(`(?i)hair|bangs|ahoge|sidelocks|braid|ponytail|twintails`)
+	eyeTagRe  = regexp.MustCompile(`(?i)\beyes?\b|eyelash|pupil|iris`)
+	bodyTagRe = regexp.MustCompile(`(?i)breast|chest|slender|waist|slim|hips|build|torso|bust|petite`)
+	faceTagRe = regexp.MustCompile(`(?i)face|chin|jaw|nose|lips|eyebrow|forehead`)
+	skinTagRe = regexp.MustCompile(`(?i)skin`)
+	qualRe    = regexp.MustCompile(`(?i)masterpiece|best quality|newest|score_|safe|professional|very aesthetic|highres`)
+)
+
+// マスターの特徴文を、グループに振り分ける（あとで画面で直せる）
+func splitFeatures(text string, prev Features) Features {
+	f := Features{UseHair: true, UseEyes: true, UseBody: prev.UseBody, UseFace: prev.UseFace, UseSkin: prev.UseSkin, UseFree: prev.UseFree}
+	var hair, eyes, body, face, skin, free []string
+	for _, t := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '\n' }) {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		plain := plainTags(t)
+		switch {
+		case qualRe.MatchString(t) || regexp.MustCompile(`(?i)^(1girl|solo|young woman)$`).MatchString(plain):
+		case eyeTagRe.MatchString(plain) && !faceTagRe.MatchString(strings.ReplaceAll(plain, "eyebrow", "")) || regexp.MustCompile(`(?i)eyes$`).MatchString(plain):
+			eyes = append(eyes, plain)
+		case hairTagRe.MatchString(plain):
+			hair = append(hair, plain)
+		case bodyTagRe.MatchString(plain):
+			body = append(body, plain)
+		case skinTagRe.MatchString(plain):
+			skin = append(skin, plain)
+		case faceTagRe.MatchString(plain):
+			face = append(face, plain)
+		default:
+			free = append(free, plain)
+		}
+	}
+	f.Hair, f.Eyes, f.Body = strings.Join(hair, ", "), strings.Join(eyes, ", "), strings.Join(body, ", ")
+	f.Face, f.Skin, f.Free = strings.Join(face, ", "), strings.Join(skin, ", "), strings.Join(free, ", ")
+	return f
+}
+
+func (w *Workspace) MasterPrompt() (ComfyPrompt, error) {
+	b, err := os.ReadFile(w.path("master", "workflow.json"))
+	if err != nil {
+		return nil, Te("マスター画像が未設定です")
+	}
+	var cp ComfyPrompt
+	return cp, json.Unmarshal(b, &cp)
+}
+
+// ---------- 生成 ----------
+
+var slugRe = regexp.MustCompile(`[^A-Za-z0-9]+`)
+
+func slug(s string) string {
+	s = strings.Trim(slugRe.ReplaceAllString(s, "_"), "_")
+	if s == "" {
+		s = "x"
+	}
+	if len(s) > 24 {
+		s = s[:24]
+	}
+	return s
+}
+
+// OutfitPlan: 衣装ごとの生成数。1つの衣装の上限（%）を超えないようにする
+func OutfitPlan(outfits []Outfit, n, maxPct int) map[string]int {
+	var act []Outfit
+	for _, o := range outfits {
+		if o.Active && strings.TrimSpace(o.Prompt) != "" {
+			act = append(act, o)
+		}
+	}
+	plan := map[string]int{}
+	if len(act) == 0 {
+		return plan
+	}
+	cap := n
+	if maxPct > 0 && maxPct < 100 {
+		cap = (n*maxPct + 99) / 100
+		if cap*len(act) < n { // 衣装が少なすぎて上限を守れないときは、均等に
+			cap = (n + len(act) - 1) / len(act)
+		}
+	}
+	for i := 0; i < n; {
+		progressed := false
+		for _, o := range act {
+			if i >= n {
+				break
+			}
+			if plan[o.Name] < cap {
+				plan[o.Name]++
+				i++
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return plan
+}
+
+// GenerateOutfits: 衣装入りの画像を n 枚つくる。出力は stage2\generated
+func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int, t *Task) error {
+	master, err := w.MasterPrompt()
+	if err != nil {
+		return err
+	}
+	if !c.Alive() {
+		return Te("ComfyUI に接続できません: %s", w.P.ComfyURL)
+	}
+	plan := OutfitPlan(w.P.Outfits, n, w.P.MaxOutfitPct)
+	if len(plan) == 0 {
+		return Te("有効な衣装プロンプトがありません")
+	}
+	outDir := w.path("stage2", "generated")
+	type job struct {
+		id   string
+		base string
+		o    string
+	}
+	var jobs []job
+	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
+	names := make([]string, 0, len(plan))
+	for k := range plan {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	w.mu.Lock()
+	w.S.Gen2Count += 0
+	seed := w.P.Gen.SeedBase + len(w.S.Images)*7 + rnd.Intn(1000)
+	w.mu.Unlock()
+	var all []GenJob
+	for _, name := range names {
+		var text string
+		for _, o := range w.P.Outfits {
+			if o.Name == name {
+				text = o.Prompt
+			}
+		}
+		for i := 0; i < plan[name]; i++ {
+			seed++
+			g := GenJob{Outfit: name, OutfitText: strings.TrimSpace(text), Seed: seed, Loras: loras}
+			if len(w.P.Gen.Poses) > 0 {
+				g.Pose = w.P.Gen.Poses[rnd.Intn(len(w.P.Gen.Poses))]
+			}
+			if len(w.P.Gen.Backgrounds) > 0 {
+				g.Background = w.P.Gen.Backgrounds[rnd.Intn(len(w.P.Gen.Backgrounds))]
+			}
+			g.Prefix = Tf("lorastudio/%s/s%d_%s_%d", w.P.Name, stage, slug(name), seed)
+			all = append(all, g)
+		}
+	}
+	rnd.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+	t.Set(0, len(all), "ComfyUI に投入中")
+	for _, g := range all {
+		if t.Cancelled() {
+			break
+		}
+		id, err := c.Submit(BuildPrompt(master, w.P, g))
+		if err != nil {
+			return Te("投入に失敗: %w", err)
+		}
+		jobs = append(jobs, job{id, Tf("s%d_%s_%d.png", stage, slug(g.Outfit), g.Seed), g.Outfit})
+		w.mu.Lock()
+		w.S.Images[jobs[len(jobs)-1].base] = &ImgState{File: jobs[len(jobs)-1].base, Outfit: g.Outfit, Status: "queued", Stage: stage, Seed: g.Seed}
+		w.mu.Unlock()
+	}
+	done := 0
+	pending := append([]job(nil), jobs...)
+	for len(pending) > 0 {
+		if t.Cancelled() {
+			break
+		}
+		time.Sleep(2 * time.Second)
+		var rest []job
+		for _, j := range pending {
+			ok, imgs, err := c.History(j.id)
+			if err != nil {
+				w.mu.Lock()
+				delete(w.S.Images, j.base)
+				w.mu.Unlock()
+				w.Logf("生成エラー: %s", err)
+				done++
+				continue
+			}
+			if !ok || len(imgs) == 0 {
+				rest = append(rest, j)
+				continue
+			}
+			dst := filepath.Join(outDir, j.base)
+			if err := c.Download(imgs[0], dst); err != nil {
+				return err
+			}
+			w.mu.Lock()
+			if im := w.S.Images[j.base]; im != nil {
+				im.Status = "new"
+				im.Rel = filepath.ToSlash(filepath.Join("stage2", "generated", j.base))
+			}
+			w.mu.Unlock()
+			t.AddThumb(dst)
+			done++
+		}
+		pending = rest
+		t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
+	}
+	_ = w.Save()
+	return nil
+}
+
+// ---------- 自動判定（タグ → 測定 → ルール → キャプション） ----------
+
+func (w *Workspace) ImgPath(im *ImgState) string { return w.path(filepath.FromSlash(im.Rel)) }
+
+func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
+	var todo []*ImgState
+	w.mu.Lock()
+	for _, im := range w.S.Images {
+		if im.Status == "new" {
+			todo = append(todo, im)
+		}
+	}
+	w.mu.Unlock()
+	sort.Slice(todo, func(i, j int) bool { return todo[i].File < todo[j].File })
+	if len(todo) == 0 {
+		return nil
+	}
+	if !tg.Ready() {
+		return Te("タグ付けの環境が未導入です（環境チェックの画面で導入してください）")
+	}
+	paths := make([]string, len(todo))
+	for i, im := range todo {
+		paths[i] = w.ImgPath(im)
+	}
+	t.Set(0, len(todo), "タグ付け中")
+	res, err := tg.Tag(paths, w.P.TaggerGPU, func(d, n int) { t.Set(d, n, Tf("タグ付け中 %d / %d", d, n)) })
+	if err != nil {
+		return err
+	}
+	for i, im := range todo {
+		tags := res[paths[i]]
+		m, merr := Analyze(paths[i], w.P, tags)
+		if merr != nil {
+			m = nil
+		}
+		v := Evaluate(w.P, tags, m)
+		keep := map[string]float64{}
+		for k, val := range tags {
+			if val >= 0.10 {
+				keep[k] = val
+			}
+		}
+		w.mu.Lock()
+		im.Tags = keep
+		im.Status, im.Rule = v.Status, v.Rule
+		if im.Stage == 1 && (v.Status == StPending || v.Status == StReview) {
+			im.Status = StAccepted // 土台の画像は、目視選別を通さず採用（自動除外にかかったものだけ外す）
+		}
+		if m != nil && m.Note != "" {
+			im.Measure = m.Note
+		}
+		im.Caption = BuildCaption(w.P, keep, BackgroundName(paths[i]))
+		w.mu.Unlock()
+		if v.Status == StAutoRejected {
+			w.moveImage(im, "rejected_auto")
+		}
+		t.Set(i+1, len(todo), Tf("判定中 %d / %d", i+1, len(todo)))
+	}
+	w.rebuildOrder()
+	return w.Save()
+}
+
+// 保存先を移す（採用・除外などのフォルダ）
+func (w *Workspace) moveImage(im *ImgState, folder string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if im.Rel == "" {
+		return
+	}
+	old := w.path(filepath.FromSlash(im.Rel))
+	dstRel := filepath.ToSlash(filepath.Join("stage2", folder, im.File))
+	if strings.HasPrefix(im.Rel, "stage1/") {
+		return
+	}
+	if im.Rel == dstRel {
+		return
+	}
+	dst := w.path(filepath.FromSlash(dstRel))
+	if err := os.Rename(old, dst); err != nil {
+		return
+	}
+	im.Rel = dstRel
+}
+
+// 目視選別の順番: 要確認を先頭に、あとは生成順
+func (w *Workspace) rebuildOrder() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var rev, rest []string
+	for k, im := range w.S.Images {
+		if im.Status == StReview {
+			rev = append(rev, k)
+		} else if im.Status == StPending {
+			rest = append(rest, k)
+		}
+	}
+	sort.Strings(rev)
+	sort.Strings(rest)
+	// すでに判定した画像も、戻れるよう末尾に置く
+	var done []string
+	for k, im := range w.S.Images {
+		if im.Status == StAccepted || im.Status == StRejected {
+			done = append(done, k)
+		}
+	}
+	sort.Strings(done)
+	w.S.Order = append(append(rev, rest...), done...)
+}
+
+// ---------- 目視選別 ----------
+
+func (w *Workspace) Decide(key string, accept bool) {
+	w.mu.Lock()
+	im := w.S.Images[key]
+	if im == nil {
+		w.mu.Unlock()
+		return
+	}
+	prev := im.Status
+	w.S.Undo = append(w.S.Undo, key+"|"+prev)
+	w.mu.Unlock()
+	if accept {
+		w.setStatus(im, StAccepted, "accepted")
+	} else {
+		w.setStatus(im, StRejected, "rejected_manual")
+	}
+}
+
+func (w *Workspace) setStatus(im *ImgState, st, folder string) {
+	w.moveImage(im, folder)
+	w.mu.Lock()
+	im.Status = st
+	w.mu.Unlock()
+}
+
+func (w *Workspace) UndoLast() string {
+	w.mu.Lock()
+	if len(w.S.Undo) == 0 {
+		w.mu.Unlock()
+		return ""
+	}
+	last := w.S.Undo[len(w.S.Undo)-1]
+	w.S.Undo = w.S.Undo[:len(w.S.Undo)-1]
+	w.mu.Unlock()
+	parts := strings.SplitN(last, "|", 2)
+	w.mu.Lock()
+	im := w.S.Images[parts[0]]
+	w.mu.Unlock()
+	if im == nil {
+		return ""
+	}
+	folder := "generated"
+	switch parts[1] {
+	case StReview, StPending, "new":
+		folder = "generated"
+	}
+	w.moveImage(im, folder)
+	w.mu.Lock()
+	im.Status = parts[1]
+	w.mu.Unlock()
+	return parts[0]
+}
+
+// 自動除外の画像を戻す
+func (w *Workspace) RestoreAuto(key string) {
+	w.mu.Lock()
+	im := w.S.Images[key]
+	w.mu.Unlock()
+	if im == nil || im.Status != StAutoRejected {
+		return
+	}
+	w.moveImage(im, "generated")
+	w.mu.Lock()
+	im.Status = StPending
+	w.mu.Unlock()
+	w.rebuildOrder()
+}
+
+func (w *Workspace) AcceptedFiles() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for _, im := range w.S.Images {
+		if im.Status == StAccepted {
+			out = append(out, w.path(filepath.FromSlash(im.Rel)))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// キャプションの設定（グループ・トリガー）を変えたとき、タグから作り直す
+func (w *Workspace) RebuildCaptions() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, im := range w.S.Images {
+		if im.Tags == nil || im.Rel == "" {
+			continue
+		}
+		im.Caption = BuildCaption(w.P, im.Tags, BackgroundName(w.path(filepath.FromSlash(im.Rel))))
+	}
+}
+
+// トリガーワードを変える。キャプションも書き換える
+func (w *Workspace) ChangeTrigger(newT string) error {
+	if err := ValidateTrigger(newT); err != nil {
+		return err
+	}
+	w.P.Trigger = newT
+	w.RebuildCaptions()
+	return w.Save()
+}
+
+// ---------- 土台（1段階目） ----------
+
+func (w *Workspace) Stage1Presets() (string, error) {
+	b, err := os.ReadFile(filepath.Join(toolDir(), "helpers", "stage1_presets_template.json"))
+	if err != nil {
+		return "", err
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal((bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})), &cfg); err != nil {
+		return "", err
+	}
+	feat := w.P.Features.PromptTags()
+	cfg["character_settings"] = map[string]any{
+		"character_name": w.P.Name, "trigger_word": w.P.Trigger, "gender_base_tag": "1girl, solo",
+		"character_features_anima": "1girl, solo, " + feat, "character_features_moss": feat,
+		"base_outfit_and_bg_tags": "waist up, white t-shirt, simple background, grey background",
+	}
+	out := w.path("stage1", "presets.json")
+	nb, _ := json.MarshalIndent(cfg, "", " ")
+	return out, os.WriteFile(out, nb, 0o644)
+}
+
+func (w *Workspace) GenerateStage1(t *Task, py string) error {
+	if w.P.Master == "" {
+		return Te("マスター画像が未設定です")
+	}
+	presets, err := w.Stage1Presets()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(py, "-X", "utf8", filepath.Join(toolDir(), "helpers", "generate_lora_dataset.py"),
+		"--image", w.path("master", w.P.Master), "--model", "anima", "--presets", presets, "--url", w.P.ComfyURL,
+		"--repeats", "10", "--output-dir", w.path("stage1", "gen"))
+	hideWindow(cmd)
+	so, _ := cmd.StdoutPipe()
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	buf := make([]byte, 4096)
+	var acc string
+	for {
+		n, err := so.Read(buf)
+		if n > 0 {
+			acc += string(buf[:n])
+			lines := strings.Split(acc, "\n")
+			acc = lines[len(lines)-1]
+			for _, l := range lines[:len(lines)-1] {
+				if l = strings.TrimSpace(l); l != "" {
+					w.Logf("土台: %s", l)
+					t.Set(t.Done, t.Total, l)
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+		if t.Cancelled() {
+			cmd.Process.Kill()
+			break
+		}
+	}
+	if err := cmd.Wait(); err != nil && !t.Cancelled() {
+		return Te("土台の生成が失敗: %w", err)
+	}
+	return w.ImportStage1()
+}
+
+// 土台の画像を state に取り込む（タグ付けは別途）
+func (w *Workspace) ImportStage1() error {
+	root := w.path("stage1", "gen")
+	var files []string
+	filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() && strings.HasSuffix(strings.ToLower(p), ".png") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	if len(files) == 0 {
+		return Te("土台の画像が見つかりません: %s", root)
+	}
+	imgDir := w.path("stage1", "images")
+	os.MkdirAll(imgDir, 0o755)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, f := range files {
+		base := "s1_" + filepath.Base(f)
+		if _, ok := w.S.Images[base]; ok {
+			continue
+		}
+		if err := copyFile(f, filepath.Join(imgDir, base)); err != nil {
+			return err
+		}
+		w.S.Images[base] = &ImgState{File: base, Outfit: "stage1", Status: "new", Stage: 1, Rel: "stage1/images/" + base}
+	}
+	return nil
+}

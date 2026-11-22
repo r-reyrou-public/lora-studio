@@ -1,0 +1,329 @@
+package main
+
+import (
+	"encoding/json"
+	"image"
+	"image/color"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gioui.org/f32"
+	"gioui.org/layout"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/unit"
+	"gioui.org/widget/material"
+)
+
+type trainState struct {
+	confirm string // 確認待ちの学習名
+	msg     string
+}
+
+func (w *Workspace) trainNames() (s1, s2 string) {
+	return w.P.Name + "_base", w.P.Name + "_anima"
+}
+
+func (a *App) pageTrain(gtx C) []layout.Widget {
+	if a.ws == nil {
+		return a.needWS()
+	}
+	w := a.ws
+	p := w.P
+	tr := &p.Train
+	var items []layout.Widget
+	items = append(items, a.cardW("学習の設定",
+		a.intField("土台のステップ数", "t.s1", &tr.Stage1Steps),
+		a.intField("本学習のステップ数", "t.s2", &tr.Stage2Steps),
+		a.intField("保存間隔（0 なら、最後のステップのものだけ保存）", "t.save", &tr.SaveEvery),
+		a.floatField("学習率 lr", "t.lr", &tr.LR),
+		a.intField("rank", "t.rank", &tr.Rank),
+		a.intField("alpha", "t.alpha", &tr.Alpha),
+		a.field("ベースモデル", "t.base", &tr.BaseModel, "", 1),
+		a.field("既存の土台 LoRA（あれば、1段階目を省けます）", "t.baselora", &p.BaseLora, "例: Anima/my_char_anima_000002000", 1),
+		a.btnW("t.save.b", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
+	))
+	s1, s2 := w.trainNames()
+	items = append(items, a.trainBlock("1段階目 土台の学習", s1, 1, tr.Stage1Steps))
+	items = append(items, a.trainBlock("2段階目 本学習（ゼロから学習。土台の画像も、最終データに入れます）", s2, 2, tr.Stage2Steps))
+	return items
+}
+
+func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
+	w := a.ws
+	logp := w.path("logs", "train_"+name+".log")
+	tp := ReadTrainProgress(logp)
+	alive := w.TrainingAlive(name)
+	files := a.trainFiles(stage)
+	saved := w.SavedLoras(name)
+	var ws []layout.Widget
+	ws = append(ws, a.label(Tf("学習に使う画像: %d 枚", len(files))))
+	if a.train.confirm == name {
+		ws = append(ws,
+			a.colored(Tf("確認: ComfyUI のモデルを解放し、約 %d ステップの学習を始めます（%.0f 秒/ステップの目安で、数時間かかります）。学習中は、ComfyUI の生成を使わないでください。", steps, 6.0), colWarn),
+			a.row(a.btnW("tr.go."+name, "開始する", func() { a.startTrain(name, stage, steps) }),
+				a.btnW("tr.cancel."+name, "やめる", func() { a.train.confirm = "" })))
+	} else {
+		ws = append(ws, a.btnW("tr.ask."+name, "開始…", func() {
+			if len(files) == 0 {
+				a.train.msg = "学習に使う画像（キャプション付き）がありません"
+				return
+			}
+			a.train.confirm = name
+		}))
+	}
+	if alive || tp.Step > 0 {
+		ws = append(ws, func(gtx C) D {
+			frac := float32(0)
+			if tp.Total > 0 {
+				frac = float32(tp.Step) / float32(tp.Total)
+			}
+			st := "停止"
+			if alive {
+				st = "学習中"
+			} else if tp.Done {
+				st = "完了"
+			}
+			return a.progress(gtx, frac, Tf("%s  %d / %d ステップ  経過 %s  残り %s  %.1f 秒/ステップ  loss %.4f", st, tp.Step, tp.Total, tp.Elapsed, tp.Remain, tp.SecPerIt, tp.Loss))
+		})
+		series := ReadLossSeries(logp, 400)
+		ws = append(ws, func(gtx C) D { return lossGraph(gtx, series) })
+		if tp.Err != "" {
+			ws = append(ws, a.colored(tp.Err, colErr))
+		}
+	}
+	if alive {
+		ws = append(ws, a.btnW("tr.stop."+name, "学習を止める", func() {
+			w.StopTraining(name)
+			a.setStatus("学習を止めました（保存済みのステップは残っています）")
+		}))
+	}
+	if len(saved) > 0 {
+		ws = append(ws, a.label("保存済み:"))
+		for _, f := range saved {
+			f := f
+			row := []layout.Widget{a.label(filepath.Base(f))}
+			if stage == 1 {
+				row = append(row, a.btnW("tr.use."+f, "これを土台にする", func() { a.useAsBase(f) }))
+			}
+			ws = append(ws, a.row(row...))
+		}
+	}
+	if a.train.msg != "" {
+		ws = append(ws, a.colored(a.train.msg, colErr))
+	}
+	return a.cardW(title, ws...)
+}
+
+// 学習データ: 1段階目=土台の採用画像、2段階目=土台の採用画像＋本学習の採用画像
+func (a *App) trainFiles(stage int) []string {
+	w := a.ws
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for _, im := range w.S.Images {
+		if im.Status != StAccepted || im.Caption == "" {
+			continue
+		}
+		if stage == 1 && im.Stage != 1 {
+			continue
+		}
+		out = append(out, w.path(filepath.FromSlash(im.Rel)))
+	}
+	return out
+}
+
+func (a *App) startTrain(name string, stage, steps int) {
+	w := a.ws
+	a.train.confirm, a.train.msg = "", ""
+	files := a.trainFiles(stage)
+	go func() {
+		c := NewComfy(w.P.ComfyURL)
+		if c.Alive() {
+			_ = c.Free() // ComfyUI のモデルを解放して、VRAM を空ける
+			time.Sleep(3 * time.Second)
+		}
+		dir, n, err := w.BuildDataset(stage, files)
+		if err != nil {
+			a.train.msg = err.Error()
+			a.invalidate()
+			return
+		}
+		yml := w.TrainYAML(name, dir, steps)
+		models := filepath.Join(w.P.ComfyDir, "models")
+		if _, err := w.StartTraining(name, yml, models); err != nil {
+			a.train.msg = err.Error()
+			a.invalidate()
+			return
+		}
+		w.S.Stage = Tf("train%d", stage)
+		_ = w.Save()
+		a.setStatus("学習を開始しました: %s（画像 %d 枚、%d ステップ）", name, n, steps)
+	}()
+}
+
+func (a *App) useAsBase(f string) {
+	w := a.ws
+	dst, err := w.DeployLoras([]string{f}, nil)
+	if err != nil || len(dst) == 0 {
+		a.setStatus("エラー: %v", err)
+		return
+	}
+	base := strings.TrimSuffix(filepath.Base(dst[0]), ".safetensors")
+	w.P.BaseLora = "Anima/" + base
+	_ = w.Save()
+	a.resetEditors()
+	a.setStatus("土台の LoRA に設定しました: %s（ComfyUI の loras\\Anima に配置しました）", w.P.BaseLora)
+}
+
+func lossGraph(gtx C, vals []float64) D {
+	h := gtx.Dp(unit.Dp(100))
+	w := gtx.Constraints.Max.X
+	size := image.Pt(w, h)
+	fill(gtx, color.NRGBA{R: 0xee, G: 0xee, B: 0xf2, A: 0xff}, size)
+	if len(vals) < 2 {
+		return D{Size: size}
+	}
+	mn, mx := vals[0], vals[0]
+	for _, v := range vals {
+		if v < mn {
+			mn = v
+		}
+		if v > mx {
+			mx = v
+		}
+	}
+	if mx-mn < 1e-9 {
+		mx = mn + 1
+	}
+	var p clip.Path
+	p.Begin(gtx.Ops)
+	for i, v := range vals {
+		x := float32(i) / float32(len(vals)-1) * float32(w)
+		y := float32(h) - float32((v-mn)/(mx-mn))*float32(h-8) - 4
+		if i == 0 {
+			p.MoveTo(f32.Pt(x, y))
+		} else {
+			p.LineTo(f32.Pt(x, y))
+		}
+	}
+	st := clip.Stroke{Path: p.End(), Width: 2}.Op().Push(gtx.Ops)
+	paint.ColorOp{Color: colAccent}.Add(gtx.Ops)
+	paint.PaintOp{}.Add(gtx.Ops)
+	st.Pop()
+	return D{Size: size}
+}
+
+// ---------- 完了 ----------
+
+func (a *App) pageDone(gtx C) []layout.Widget {
+	if a.ws == nil {
+		return a.needWS()
+	}
+	w := a.ws
+	p := w.P
+	_, s2 := w.trainNames()
+	saved := w.SavedLoras(s2)
+	var items []layout.Widget
+	e := a.editor("done.prompt", p.CopyPrompt(), false)
+	e.ReadOnly = true
+	if e.Text() != p.CopyPrompt() {
+		e.SetText(p.CopyPrompt())
+	}
+	items = append(items, a.cardW("コピーして使えるプロンプトの先頭（選択してコピーできます）",
+		func(gtx C) D {
+			return a.border(gtx, func(gtx C) D {
+				return layout.UniformInset(unit.Dp(6)).Layout(gtx, material.Editor(a.th, e, "").Layout)
+			})
+		},
+		a.label("トリガーワードの直後に、必ず「, 」を入れます（このプロンプトは、そうなっています）。"),
+	))
+	var rows []layout.Widget
+	if len(saved) == 0 {
+		rows = append(rows, a.label("本学習の LoRA は、まだありません。"))
+	}
+	for _, f := range saved {
+		f := f
+		rows = append(rows, a.label(filepath.Base(f)))
+	}
+	rows = append(rows,
+		a.label(Tf("出力先: %s", w.path("loras", "_train", s2))),
+		a.label(Tf("ComfyUI への配置先: %s", filepath.Join(p.ComfyDir, "models", "loras", "Anima"))),
+		vgap(4),
+		a.row(a.btnW("d.deploy", "ComfyUI の loras\\Anima に配置し、LoraManager に登録", func() { go a.deployAndRegister(saved) })),
+	)
+	items = append(items, a.cardW("完成した LoRA", rows...))
+	items = append(items, a.cardW("使う側の注意",
+		a.colored("LoraManager の TriggerWord Toggle の出力は、末尾にカンマが付きません。", colWarn),
+		a.label("ワークフローの StringConcatenate の delimiter を「, 」（カンマ＋半角スペース）にしないと、トリガーワードが次の語とくっつきます（例: mychar01anime）。"),
+		a.label("手作業で登録する場合: LoRA を loras\\Anima に置く → LoraManager を全件再スキャン → .metadata.json に base_model=Anima と trainedWords を書く → 再スキャン。"),
+	))
+	items = append(items, a.cardW("", a.btnW("d.done", "このキャラを「完了」にする", func() { w.S.Stage = "done"; _ = w.Save() })))
+	return items
+}
+
+func (a *App) deployAndRegister(files []string) {
+	w := a.ws
+	if len(files) == 0 {
+		a.setStatus("エラー: 配置する LoRA がありません")
+		return
+	}
+	dst, err := w.DeployLoras(files, nil)
+	if err != nil {
+		a.setStatus("エラー: %s", err)
+		return
+	}
+	c := NewComfy(w.P.ComfyURL)
+	if !c.Alive() {
+		a.setStatus("配置しました（%d 個）。ComfyUI が未接続のため、LoraManager への登録は手作業です", len(dst))
+		return
+	}
+	if err := registerLoraManager(c, dst, w.P.Trigger); err != nil {
+		a.setStatus("配置しました。LoraManager への登録に失敗: %s", err)
+		return
+	}
+	a.setStatus("配置と LoraManager への登録が終わりました（%d 個）", len(dst))
+	beep()
+}
+
+// LoraManager: 全件再スキャン → 自動作成された .metadata.json に base_model / trainedWords を書く → 再スキャン
+func registerLoraManager(c *Comfy, files []string, trigger string) error {
+	scan := func() error {
+		r, err := c.Client.Get(c.Base + "/api/lm/loras/scan?full_rebuild=true")
+		if err != nil {
+			return err
+		}
+		r.Body.Close()
+		time.Sleep(6 * time.Second)
+		return nil
+	}
+	if err := scan(); err != nil {
+		return err
+	}
+	for _, f := range files {
+		meta := strings.TrimSuffix(f, ".safetensors") + ".metadata.json"
+		b, err := os.ReadFile(meta)
+		if err != nil {
+			return Te("LoraManager が .metadata.json を作っていません: %s", filepath.Base(meta))
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			return err
+		}
+		m["base_model"] = "Anima"
+		civ, _ := m["civitai"].(map[string]any)
+		if civ == nil {
+			civ = map[string]any{}
+		}
+		civ["trainedWords"] = []string{trigger}
+		civ["baseModel"] = "Anima"
+		m["civitai"] = civ
+		nb, _ := json.MarshalIndent(m, "", "  ")
+		if err := os.WriteFile(meta, nb, 0o644); err != nil {
+			return err
+		}
+	}
+	return scan()
+}

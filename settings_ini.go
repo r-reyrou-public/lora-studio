@@ -1,0 +1,130 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// ---------- INI の読み書き（[節] と key=value。; と # で始まる行はコメント） ----------
+
+type iniData map[string]map[string]string
+
+func parseINI(text string) iniData {
+	d := iniData{}
+	sec := ""
+	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(line, string([]byte{0xEF, 0xBB, 0xBF})))
+		if line == "" || line[0] == ';' || line[0] == '#' {
+			continue
+		}
+		if line[0] == '[' && strings.HasSuffix(line, "]") {
+			sec = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			continue
+		}
+		if i := strings.Index(line, "="); i > 0 {
+			if d[sec] == nil {
+				d[sec] = map[string]string{}
+			}
+			d[sec][strings.ToLower(strings.TrimSpace(line[:i]))] = strings.TrimSpace(line[i+1:])
+		}
+	}
+	return d
+}
+
+func (d iniData) str(sec, key, def string) string {
+	if v, ok := d[sec][key]; ok {
+		return v
+	}
+	return def
+}
+
+func (d iniData) boolean(sec, key string, def bool) bool {
+	switch strings.ToLower(d.str(sec, key, "")) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return def
+}
+
+func (d iniData) integer(sec, key string, def int) int {
+	if v, err := strconv.Atoi(d.str(sec, key, "")); err == nil {
+		return v
+	}
+	return def
+}
+
+func b2s(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+func (s Settings) toINI() string {
+	var sb strings.Builder
+	sb.WriteString("; LoRA Studio settings / LoRA Studio の設定\r\n")
+	sb.WriteString("; lang = ja | en      theme = system | light | dark\r\n\r\n")
+	sb.WriteString("[general]\r\n")
+	fmt.Fprintf(&sb, "lang=%s\r\ntheme=%s\r\ntext_size=%g\r\nroot=%s\r\nlast_project=%s\r\nopen_last=%s\r\nremember_window=%s\r\n\r\n",
+		s.Lang, s.Theme, s.TextSize, s.Root, s.LastProject, b2s(s.OpenLast), b2s(s.RememberWin))
+	sb.WriteString("[paths]\r\n")
+	fmt.Fprintf(&sb, "comfy_url=%s\r\ncomfy_dir=%s\r\nai_toolkit=%s\r\n\r\n", s.ComfyURL, s.ComfyDir, s.AiToolkit)
+	sb.WriteString("[window]\r\n")
+	fmt.Fprintf(&sb, "x=%d\r\ny=%d\r\nwidth=%d\r\nheight=%d\r\nmaximized=%s\r\nvalid=%s\r\n",
+		s.Win.X, s.Win.Y, s.Win.W, s.Win.H, b2s(s.Win.Max), b2s(s.Win.Valid))
+	return sb.String()
+}
+
+func LoadSettings() Settings {
+	s := DefaultSettings()
+	if b, err := os.ReadFile(settingsPath()); err == nil {
+		d := parseINI(string(b))
+		s.Lang = d.str("general", "lang", s.Lang)
+		s.Theme = d.str("general", "theme", s.Theme)
+		if v, err := strconv.ParseFloat(d.str("general", "text_size", ""), 32); err == nil {
+			s.TextSize = float32(v)
+		}
+		s.Root = d.str("general", "root", s.Root)
+		s.LastProject = d.str("general", "last_project", "")
+		s.OpenLast = d.boolean("general", "open_last", s.OpenLast)
+		s.RememberWin = d.boolean("general", "remember_window", s.RememberWin)
+		s.ComfyURL = d.str("paths", "comfy_url", s.ComfyURL)
+		s.ComfyDir = d.str("paths", "comfy_dir", "")
+		s.AiToolkit = d.str("paths", "ai_toolkit", "")
+		s.Win = WinPlace{X: d.integer("window", "x", 0), Y: d.integer("window", "y", 0), W: d.integer("window", "width", 0),
+			H: d.integer("window", "height", 0), Max: d.boolean("window", "maximized", false), Valid: d.boolean("window", "valid", false)}
+	}
+	if s.Lang != "en" {
+		s.Lang = "ja"
+	}
+	if s.Theme != "light" && s.Theme != "dark" {
+		s.Theme = "system"
+	}
+	if s.TextSize < 10 || s.TextSize > 24 {
+		s.TextSize = 14
+	}
+	if s.Root == "" {
+		s.Root = defaultRoot
+	}
+	if s.ComfyURL == "" {
+		s.ComfyURL = pathDefaults.ComfyURL
+	}
+	return s
+}
+
+func (s Settings) Save() error {
+	p := settingsPath()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(s.toINI()), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}

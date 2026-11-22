@@ -1,0 +1,433 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+// ---------- PNG に埋め込まれた ComfyUI プロンプトの取り出し ----------
+
+// ReadPNGText: PNG の tEXt / iTXt チャンクを全部読む
+func ReadPNGText(path string) (map[string]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) < 8 || string(b[1:4]) != "PNG" {
+		return nil, Te("PNG ではありません")
+	}
+	out := map[string]string{}
+	i := 8
+	for i+8 <= len(b) {
+		n := int(binary.BigEndian.Uint32(b[i:]))
+		typ := string(b[i+4 : i+8])
+		if i+8+n > len(b) {
+			break
+		}
+		data := b[i+8 : i+8+n]
+		switch typ {
+		case "tEXt":
+			if k := bytes.IndexByte(data, 0); k > 0 {
+				out[string(data[:k])] = string(data[k+1:])
+			}
+		case "iTXt":
+			if k := bytes.IndexByte(data, 0); k > 0 && len(data) > k+3 {
+				key := string(data[:k])
+				rest := data[k+3:] // 圧縮フラグ・方式を飛ばす
+				// 言語タグ・翻訳キーを飛ばす
+				for c := 0; c < 2; c++ {
+					j := bytes.IndexByte(rest, 0)
+					if j < 0 {
+						rest = nil
+						break
+					}
+					rest = rest[j+1:]
+				}
+				if data[k+1] == 0 {
+					out[key] = string(rest)
+				}
+			}
+		case "IEND":
+			return out, nil
+		}
+		i += 12 + n
+	}
+	return out, nil
+}
+
+type ComfyPrompt map[string]map[string]any // node id → {class_type, inputs}
+
+func ExtractPrompt(path string) (ComfyPrompt, error) {
+	t, err := ReadPNGText(path)
+	if err != nil {
+		return nil, err
+	}
+	raw, ok := t["prompt"]
+	if !ok {
+		return nil, Te("この画像には ComfyUI のプロンプトが埋め込まれていません。ComfyUI で再現生成した画像を、マスターに指定してください")
+	}
+	var p ComfyPrompt
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p ComfyPrompt) Clone() ComfyPrompt {
+	b, _ := json.Marshal(p)
+	var o ComfyPrompt
+	_ = json.Unmarshal(b, &o)
+	return o
+}
+
+func (p ComfyPrompt) inputs(id string) map[string]any {
+	if n, ok := p[id]; ok {
+		if in, ok := n["inputs"].(map[string]any); ok {
+			return in
+		}
+	}
+	return nil
+}
+
+func (p ComfyPrompt) GetString(id, key string) string {
+	if in := p.inputs(id); in != nil {
+		if s, ok := in[key].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (p ComfyPrompt) Set(id, key string, v any) {
+	if in := p.inputs(id); in != nil {
+		in[key] = v
+	}
+}
+
+// マスターから、特徴・画風・ネガティブ・LoRA・生成条件を拾う
+type MasterInfo struct {
+	Features, Style, Negative string
+	Checkpoint                string
+	Steps                     int
+	CFG                       float64
+	Loras                     []LoraSel
+}
+
+func ReadMasterInfo(cp ComfyPrompt, n NodeMap) MasterInfo {
+	mi := MasterInfo{
+		Features:   cp.GetString(n.Features, "value"),
+		Style:      cp.GetString(n.Style, "value"),
+		Negative:   cp.GetString(n.Negative, "text"),
+		Checkpoint: cp.GetString(n.Ckpt, "ckpt_name"),
+	}
+	if in := cp.inputs(n.Sampler); in != nil {
+		if f, ok := in["steps"].(float64); ok {
+			mi.Steps = int(f)
+		}
+		if f, ok := in["cfg"].(float64); ok {
+			mi.CFG = f
+		}
+	}
+	if in := cp.inputs(n.LoraLoad); in != nil {
+		var arr []any
+		switch v := in["loras"].(type) {
+		case []any:
+			arr = v
+		case map[string]any:
+			arr, _ = v["__value__"].([]any)
+		}
+		for _, a := range arr {
+			if m, ok := a.(map[string]any); ok {
+				name, _ := m["name"].(string)
+				st, _ := m["strength"].(float64)
+				act, _ := m["active"].(bool)
+				if name != "" && act {
+					mi.Loras = append(mi.Loras, LoraSel{Name: name, Strength: st})
+				}
+			}
+		}
+	}
+	return mi
+}
+
+// ---------- API ----------
+
+type Comfy struct {
+	Base   string
+	Client *http.Client
+}
+
+func NewComfy(base string) *Comfy {
+	return &Comfy{Base: strings.TrimRight(base, "/"), Client: &http.Client{Timeout: 30 * time.Second}}
+}
+
+func (c *Comfy) getJSON(path string, v any) error {
+	r, err := c.Client.Get(c.Base + path)
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		b, _ := io.ReadAll(r.Body)
+		return Te("%s: %d %s", path, r.StatusCode, string(b))
+	}
+	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func (c *Comfy) postJSON(path string, body any, v any) error {
+	b, _ := json.Marshal(body)
+	r, err := c.Client.Post(c.Base+path, "application/json", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	rb, _ := io.ReadAll(r.Body)
+	if r.StatusCode != 200 {
+		return Te("%s: %d %s", path, r.StatusCode, string(rb))
+	}
+	if v != nil {
+		return json.Unmarshal(rb, v)
+	}
+	return nil
+}
+
+func (c *Comfy) Alive() bool {
+	var v map[string]any
+	return c.getJSON("/system_stats", &v) == nil
+}
+
+func (c *Comfy) Submit(p ComfyPrompt) (string, error) {
+	var resp struct {
+		PromptID   string         `json:"prompt_id"`
+		NodeErrors map[string]any `json:"node_errors"`
+	}
+	if err := c.postJSON("/prompt", map[string]any{"prompt": p}, &resp); err != nil {
+		return "", err
+	}
+	if len(resp.NodeErrors) > 0 {
+		return "", Te("node_errors: %v", resp.NodeErrors)
+	}
+	return resp.PromptID, nil
+}
+
+type QueueInfo struct{ Running, Pending int }
+
+func (c *Comfy) Queue() (QueueInfo, error) {
+	var q struct {
+		R []any `json:"queue_running"`
+		P []any `json:"queue_pending"`
+	}
+	if err := c.getJSON("/queue", &q); err != nil {
+		return QueueInfo{}, err
+	}
+	return QueueInfo{len(q.R), len(q.P)}, nil
+}
+
+type OutImage struct{ Filename, Subfolder, Type string }
+
+// History: 完了していれば画像の一覧を返す
+func (c *Comfy) History(id string) (done bool, imgs []OutImage, err error) {
+	var h map[string]struct {
+		Outputs map[string]struct {
+			Images []struct {
+				Filename  string `json:"filename"`
+				Subfolder string `json:"subfolder"`
+				Type      string `json:"type"`
+			} `json:"images"`
+		} `json:"outputs"`
+		Status struct {
+			Completed bool   `json:"completed"`
+			StatusStr string `json:"status_str"`
+		} `json:"status"`
+	}
+	if err = c.getJSON("/history/"+id, &h); err != nil {
+		return
+	}
+	e, ok := h[id]
+	if !ok {
+		return false, nil, nil
+	}
+	if e.Status.StatusStr == "error" {
+		return true, nil, Te("ComfyUI がエラーを返しました")
+	}
+	for _, o := range e.Outputs {
+		for _, im := range o.Images {
+			imgs = append(imgs, OutImage{im.Filename, im.Subfolder, im.Type})
+		}
+	}
+	return e.Status.Completed || len(imgs) > 0, imgs, nil
+}
+
+func (c *Comfy) Download(im OutImage, dest string) error {
+	q := url.Values{"filename": {im.Filename}, "subfolder": {im.Subfolder}, "type": {im.Type}}
+	r, err := c.Client.Get(c.Base + "/view?" + q.Encode())
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return Te("view: %d", r.StatusCode)
+	}
+	f, err := os.Create(dest)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, r.Body)
+	return err
+}
+
+func (c *Comfy) Free() error {
+	return c.postJSON("/free", map[string]any{"unload_models": true, "free_memory": true}, nil)
+}
+
+// 利用できるファイル名の一覧（チェックポイント・LoRA）と、ノードの有無
+func (c *Comfy) ObjectInfo(class string) (map[string]any, error) {
+	var v map[string]any
+	err := c.getJSON("/object_info/"+url.PathEscape(class), &v)
+	return v, err
+}
+
+func (c *Comfy) HasNode(class string) bool {
+	v, err := c.ObjectInfo(class)
+	if err != nil {
+		return false
+	}
+	_, ok := v[class]
+	return ok
+}
+
+func (c *Comfy) Checkpoints() []string {
+	v, err := c.ObjectInfo("CheckpointLoaderSimple")
+	if err != nil {
+		return nil
+	}
+	return firstEnum(v, "CheckpointLoaderSimple", "ckpt_name")
+}
+
+func firstEnum(v map[string]any, class, key string) []string {
+	n, _ := v[class].(map[string]any)
+	in, _ := n["input"].(map[string]any)
+	req, _ := in["required"].(map[string]any)
+	f, _ := req[key].([]any)
+	if len(f) == 0 {
+		return nil
+	}
+	arr, _ := f[0].([]any)
+	var out []string
+	for _, a := range arr {
+		if s, ok := a.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ---------- 生成リクエストの組み立て ----------
+
+type GenJob struct {
+	Outfit     string // 衣装の名前
+	OutfitText string // 衣装プロンプト全文
+	Pose       string
+	Background string
+	Seed       int
+	Prefix     string // 出力のファイル名の接頭語
+	Loras      []LoraSel
+}
+
+func loraEntry(l LoraSel) map[string]any {
+	return map[string]any{"name": l.Name, "strength": l.Strength, "active": true, "expanded": false,
+		"clipStrength": l.Strength, "selected": false, "locked": false}
+}
+
+// BuildPrompt: マスターのワークフローに、差し込み口①〜⑥を入れる
+func BuildPrompt(master ComfyPrompt, p *Project, j GenJob) ComfyPrompt {
+	q := master.Clone()
+	n := p.Nodes
+	feat := p.Features.PromptTags()
+	parts := []string{p.Trigger, "1girl, solo"}
+	if feat != "" {
+		parts = append(parts, feat)
+	}
+	if p.Style != "" {
+		parts = append(parts, p.Style)
+	}
+	if j.OutfitText != "" {
+		parts = append(parts, j.OutfitText)
+	}
+	if j.Pose != "" {
+		parts = append(parts, j.Pose)
+	}
+	if j.Background != "" {
+		parts = append(parts, j.Background)
+	}
+	if rp := p.RulePositive(); rp != "" {
+		parts = append(parts, rp)
+	}
+	q.Set(n.Features, "value", strings.Join(parts, ", "))
+	q.Set(n.Style, "value", "")
+	q.Set(n.Rules, "value", "")
+	neg := p.BuildNegative()
+	old := master.GetString(n.Negative, "text")
+	if neg != "" {
+		if old != "" {
+			neg += ",\n" + old
+		}
+		q.Set(n.Negative, "text", neg)
+	}
+	loras := j.Loras
+	if loras == nil {
+		loras = p.Gen.Loras
+	}
+	var arr []any
+	var txt []string
+	for _, l := range loras {
+		arr = append(arr, loraEntry(l))
+		txt = append(txt, Tf("<lora:%s:%.2f>", l.Name, l.Strength))
+	}
+	q.Set(n.LoraLoad, "loras", map[string]any{"__value__": arr})
+	q.Set(n.LoraLoad, "text", strings.Join(txt, " "))
+	q.Set(n.Sampler, "seed", j.Seed)
+	if p.Gen.Steps > 0 {
+		q.Set(n.Sampler, "steps", p.Gen.Steps)
+	}
+	if p.Gen.CFG > 0 {
+		q.Set(n.Sampler, "cfg", p.Gen.CFG)
+	}
+	if p.Gen.Checkpoint != "" {
+		q.Set(n.Ckpt, "ckpt_name", p.Gen.Checkpoint)
+	}
+	q.Set(n.Save, "filename_prefix", j.Prefix)
+	return q
+}
+
+// 特徴（グループのスイッチに従う）。生成プロンプト用は強調付き。
+func (f Features) PromptTags() string {
+	var a []string
+	if f.Hair != "" {
+		a = append(a, f.Hair)
+	}
+	if f.Eyes != "" {
+		a = append(a, f.Eyes)
+	}
+	if f.Body != "" {
+		a = append(a, f.Body)
+	}
+	if f.Face != "" {
+		a = append(a, f.Face)
+	}
+	if f.Skin != "" {
+		a = append(a, f.Skin)
+	}
+	if f.Free != "" {
+		a = append(a, f.Free)
+	}
+	return strings.Join(a, ", ")
+}
