@@ -68,3 +68,7 @@ extra arguments are folders of sample images.
 
 Early version. Eye measurement is a simple heuristic: it sends suspicious images to "needs check"
 instead of excluding them automatically.
+
+## License
+
+[MIT](LICENSE)
