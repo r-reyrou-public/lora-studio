@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,9 +31,14 @@ func toolDir() string {
 }
 
 const (
-	wdModelURL = "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/main/model.onnx"
-	cascadeURL = "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/master/lbpcascade_animeface.xml"
-	wdTagsURL  = "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/main/selected_tags.csv"
+	// 取得元は、特定のコミットに固定し、内容を SHA-256 で確かめる（配布元が書き換わっても、別のものを取り込まないため）
+	wdModelURL = "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/627aef95638667ddcaa3ac8ae625e88ea5b02f51/model.onnx"
+	cascadeURL = "https://raw.githubusercontent.com/nagadomi/lbpcascade_animeface/2ec7e559c4c38f146479021812c1f95f7707bcce/lbpcascade_animeface.xml"
+	wdTagsURL  = "https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3/resolve/627aef95638667ddcaa3ac8ae625e88ea5b02f51/selected_tags.csv"
+
+	wdModelSHA = "e6774bff34d43bd49f75a47db4ef217dce701c9847b546523eb85ff6dbba1db1"
+	cascadeSHA = "9376d30ac38db6bda2a68b88b3b76bbd7e6aa33af47f7f5c76bc88ca75f1ce30"
+	wdTagsSHA  = "298633d94d0031d2081c0893f29c82eab7f0df00b08483ba8f29d1e979441217"
 )
 
 type TaggerEnv struct{ Dir string }
@@ -91,19 +98,19 @@ func (t *TaggerEnv) Install(log func(string)) error {
 			return err
 		}
 	}
-	for _, f := range [][2]string{{wdTagsURL, t.Tags()}, {cascadeURL, t.Cascade()}, {wdModelURL, t.Model()}} {
+	for _, f := range [][3]string{{wdTagsURL, t.Tags(), wdTagsSHA}, {cascadeURL, t.Cascade(), cascadeSHA}, {wdModelURL, t.Model(), wdModelSHA}} {
 		if fileOK(f[1]) {
 			continue
 		}
 		log(Tf("ダウンロード: %s", f[0]))
-		if err := download(f[0], f[1], log); err != nil {
+		if err := download(f[0], f[1], f[2], log); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func download(u, dest string, log func(string)) error {
+func download(u, dest, wantSHA string, log func(string)) error {
 	r, err := bigDownloadClient.Get(u)
 	if err != nil {
 		return err
@@ -117,13 +124,19 @@ func download(u, dest string, log func(string)) error {
 	if err != nil {
 		return err
 	}
+	h := sha256.New()
 	var done int64
 	buf := make([]byte, 1<<20)
 	last := time.Now()
 	for {
 		n, err := r.Body.Read(buf)
 		if n > 0 {
-			f.Write(buf[:n])
+			h.Write(buf[:n])
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				f.Close()
+				os.Remove(tmp)
+				return werr
+			}
 			done += int64(n)
 			if time.Since(last) > 3*time.Second {
 				log(Tf("  %.0f / %.0f MB", float64(done)/1e6, float64(r.ContentLength)/1e6))
@@ -138,7 +151,14 @@ func download(u, dest string, log func(string)) error {
 			return err
 		}
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); wantSHA != "" && got != wantSHA {
+		os.Remove(tmp)
+		return Te("ダウンロードしたファイルの SHA-256 が、想定と違います（%s）。取り込みを中止しました", got)
+	}
 	return os.Rename(tmp, dest)
 }
 

@@ -438,3 +438,22 @@ func TestSecurityHostileTaggerJSON(t *testing.T) {
 		t.Errorf("型の違う値を、受け入れる")
 	}
 }
+
+func TestDownloadVerifiesSHA256(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("hello")) }))
+	defer srv.Close()
+	dir := t.TempDir()
+	good := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+	if err := download(srv.URL, filepath.Join(dir, "a"), good, func(string) {}); err != nil {
+		t.Fatalf("正しいハッシュで失敗: %v", err)
+	}
+	if err := download(srv.URL, filepath.Join(dir, "b"), strings.Repeat("0", 64), func(string) {}); err == nil {
+		t.Errorf("ハッシュの違うファイルを受け入れた")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b")); err == nil {
+		t.Errorf("ハッシュの違うファイルが残った")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "b.part")); err == nil {
+		t.Errorf("一時ファイルが残った")
+	}
+}

@@ -67,6 +67,15 @@ func RunChecks(p *Project, workRoot string, tg *TaggerEnv) []CheckItem {
 			add("生成用モデル", "チェックポイント", Missing, "checkpoints フォルダに Anima 系のモデルを置いてください（入手先とライセンスは、各自で確認）", "", true)
 		} else {
 			add("生成用モデル", "チェックポイント", OK, Tf("%d 個（例: %s）", len(cks), cks[0]), "", true)
+			if p.Gen.Checkpoint != "" {
+				if b, msg, st := p.StatusOf(p.Gen.Checkpoint); b > 0 {
+					lv := OK
+					if st == ckWarn {
+						lv = Warn
+					}
+					add("生成用モデル", "チェックポイントの構造", lv, msg, "", false)
+				}
+			}
 		}
 	} else {
 		add("ComfyUI", "API に接続", Missing, Tf("ComfyUI が起動していません（%s）。起動してから「再確認」を押してください", p.ComfyURL), "", true)
@@ -138,6 +147,7 @@ func (w *Workspace) DeployLoras(files []string, c *Comfy) ([]string, error) {
 		}
 		out = append(out, d)
 	}
+	w.ScrubDeployed(out) // 配置したコピーから、個人に結びつきうるメタデータを取り除く
 	return out, nil
 }
 

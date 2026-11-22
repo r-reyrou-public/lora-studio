@@ -16,6 +16,7 @@ import (
 // （以前の学習で、トリガーのみは効かず、髪色・瞳のタグを足すと効いた、という知見から作った）
 
 type VerifyRow struct {
+	Ckpt   string  `json:"ckpt"`
 	LoRA   string  `json:"lora"`
 	Mode   string  `json:"mode"` // only = トリガーのみ / chip = トリガー＋髪色・瞳
 	Outfit string  `json:"outfit"`
@@ -118,6 +119,20 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 	if len(outfits) == 0 {
 		return Te("検証には、有効な衣装プロンプトが要ります（「衣装・生成設定」で、色の強いものを入れてください）")
 	}
+	// 検証に使うチェックポイント（指定がなければ、プロジェクトの）
+	pc := *w.P
+	if w.VerifyCkpt != "" {
+		pc.Gen.Checkpoint = w.VerifyCkpt
+	}
+	for _, ln := range loras { // LoRA ごとに、その LoRA の土台のブロック数と比べる
+		ref := pc.LoraBlocksByName(ln)
+		if ref == 0 {
+			ref = pc.TrainBlocks()
+		}
+		if b, msg, lv := pc.StatusAgainst(pc.Gen.Checkpoint, ref, Tf("LoRA（%s）", ln)); b > 0 && lv == ckWarn {
+			w.Logf("警告: %s", msg)
+		}
+	}
 	hk, ek := hairColorKey(w.P.Features.HairColor), eyeColorKey(w.P.Features.Eyes)
 	if hk == "" && ek == "" {
 		return Te("髪色か瞳の色が未設定のため、判定できません（「マスター・特徴」で入れてください）")
@@ -148,7 +163,7 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 				g := GenJob{Outfit: o.Name, Seed: w.P.Gen.SeedBase + oi*7 + 1, Loras: stack,
 					RawPositive: lead + ", " + strings.TrimSpace(o.Prompt),
 					Prefix:      fmt.Sprintf("lorastudio/%s/verify/%s_%s_%d", w.P.Name, short, mode, oi+1)}
-				id, err := c.Submit(BuildPrompt(master, w.P, g))
+				id, err := c.Submit(BuildPrompt(master, &pc, g))
 				if err != nil {
 					return Te("投入に失敗: %w", err)
 				}
@@ -200,7 +215,7 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 	var rows []VerifyRow
 	for i, j := range jobs {
 		tags := res[paths[i]]
-		r := VerifyRow{LoRA: j.lora, Mode: j.mode, Outfit: j.outfit, File: j.file}
+		r := VerifyRow{Ckpt: pc.Gen.Checkpoint, LoRA: j.lora, Mode: j.mode, Outfit: j.outfit, File: j.file}
 		r.Hair, r.Eyes = tags[hk], tags[ek]
 		r.HairOK = hk == "" || r.Hair >= 0.5
 		r.EyesOK = ek == "" || r.Eyes >= 0.4

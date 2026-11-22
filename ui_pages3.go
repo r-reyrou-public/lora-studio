@@ -34,7 +34,10 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 	p := w.P
 	tr := &p.Train
 	var items []layout.Widget
+	pl := p.BlockPlan()
 	items = append(items, a.cardW("学習の設定",
+		a.colored(pl.Msg, levelColor(pl.Level)),
+		vgap(4),
 		a.intField("土台のステップ数", "t.s1", &tr.Stage1Steps),
 		a.intField("本学習のステップ数", "t.s2", &tr.Stage2Steps),
 		a.intField("保存間隔（0 なら、最後のステップのものだけ保存）", "t.save", &tr.SaveEvery),
@@ -42,6 +45,8 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 		a.intField("rank", "t.rank", &tr.Rank),
 		a.intField("alpha", "t.alpha", &tr.Alpha),
 		a.field("ベースモデル", "t.base", &tr.BaseModel, "", 1),
+		a.intField("学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）", "t.blocks", &tr.Blocks),
+		a.colored(Tf("現在の判定: %d ブロック。生成に使うチェックポイントと、この数が同じだと、LoRA が正しく効きます（違うと、ブロックの番号がずれます）。拡張版（40・52 ブロック）を土台に学習する場合は、その数を入れてください", p.TrainBlocks()), colGray),
 		a.colored("学習用のベースモデルです（ai-toolkit が読み込む、Hugging Face 上のモデル名）。画像生成用のチェックポイントとは、別のものです。", colGray),
 		a.field("既存の土台 LoRA（あれば、1段階目を省けます）", "t.baselora", &p.BaseLora, "例: Anima/my_char_anima_000002000", 1),
 		a.btnW("t.save.b", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
@@ -185,6 +190,17 @@ func (a *App) startTrain(name string, stage, steps int) {
 }
 
 func (a *App) useAsBase(f string) {
+	if !a.baseBusy.CompareAndSwap(false, true) { // 連打と、変換中の画面の停止を避ける
+		return
+	}
+	go func() {
+		defer handlePanic()
+		defer a.baseBusy.Store(false)
+		a.useAsBaseNow(f)
+	}()
+}
+
+func (a *App) useAsBaseNow(f string) {
 	w := a.ws
 	dst, err := w.DeployLoras([]string{f}, nil)
 	if err != nil || len(dst) == 0 {
@@ -192,6 +208,22 @@ func (a *App) useAsBase(f string) {
 		return
 	}
 	base := strings.TrimSuffix(filepath.Base(dst[0]), ".safetensors")
+	if pl := w.P.BlockPlan(); pl.NeedRemap && pl.Possible { // 生成に使うチェックポイントが、土台と違う構造なら、変換したものを土台にする
+		cf, info, err := w.ConvertForTarget(f)
+		if err != nil {
+			a.setStatus("エラー: %s", err)
+			return
+		}
+		if cf != f {
+			d2, err := w.DeployLoras([]string{cf}, nil)
+			if err != nil || len(d2) == 0 {
+				a.setStatus("エラー: %v", err)
+				return
+			}
+			base = strings.TrimSuffix(filepath.Base(d2[0]), ".safetensors")
+			w.Logf("%s", info)
+		}
+	}
 	w.P.BaseLora = "Anima/" + base
 	_ = w.Save()
 	a.resetEditors()
@@ -293,15 +325,31 @@ func (a *App) pageDone(gtx C) []layout.Widget {
 }
 
 func (a *App) deployAndRegister(files []string) {
-	if a.deployBusy { // 連打で、配置と登録が、同時に走らないように
+	if !a.deployBusy.CompareAndSwap(false, true) { // 連打で、配置と登録が、同時に走らないように
 		return
 	}
-	a.deployBusy = true
-	defer func() { a.deployBusy = false }()
+	defer a.deployBusy.Store(false)
 	w := a.ws
 	if len(files) == 0 {
 		a.setStatus("エラー: 配置する LoRA がありません")
 		return
+	}
+	// 生成に使うチェックポイントの、ブロック数に合わせる（必要なら、変換したものも、一緒に配置・登録する）
+	if pl := w.P.BlockPlan(); pl.NeedRemap && pl.Possible {
+		var conv []string
+		for _, f := range files {
+			cf, info, err := w.ConvertForTarget(f)
+			if err != nil { // 変換できなくても、元のファイルは配置する
+				w.Logf("%s: %v", filepath.Base(f), err)
+				a.setStatus("変換できなかったため、元のファイルだけを配置します: %v", err)
+				continue
+			}
+			w.Logf("%s", info)
+			if cf != f {
+				conv = append(conv, cf)
+			}
+		}
+		files = append(files, conv...)
 	}
 	dst, err := w.DeployLoras(files, nil)
 	if err != nil {

@@ -39,6 +39,12 @@ func main() {
 		// 使い方: -new-project <置き場所> <名前> <トリガー> [マスター画像.png] [特徴.json]
 		os.Exit(newProjectCLI(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "-remap" {
+		os.Exit(remapCLI(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-audit" {
+		os.Exit(auditCLI(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "-verify" {
 		os.Exit(verifyCLI(os.Args[2:]))
 	}

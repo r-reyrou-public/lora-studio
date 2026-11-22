@@ -59,6 +59,7 @@ type TrainSettings struct {
 	Resolution  []int   `json:"resolution"`
 	Repeats     int     `json:"repeats"`
 	BaseModel   string  `json:"base_model"`
+	Blocks      int     `json:"blocks"` // 学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）
 }
 
 type Features struct {
@@ -88,27 +89,28 @@ type Project struct {
 	Style    string   `json:"style"`
 	Negative string   `json:"negative"` // マスター由来のネガティブ
 	// 髪色（インナーカラー判定の基準）と瞳の色相(度)
-	HairHue         string        `json:"hair_color"` // black / brown ... （判定は明るさ中心）
-	EyeHue          float64       `json:"eye_hue"`    // 0〜360
-	Rules           []Rule        `json:"rules"`
-	Outfits         []Outfit      `json:"outfits"`
-	Gen             GenSettings   `json:"gen"`
-	Train           TrainSettings `json:"train"`
-	Nodes           NodeMap       `json:"nodes"`
-	Target          int           `json:"target"`         // 規定枚数
-	MaxOutfitPct    int           `json:"max_outfit_pct"` // 1つの衣装の上限（%）
-	BaseLora        string        `json:"base_lora"`      // 既存の土台 LoRA（空なら1段階目で作る）
-	Master          string        `json:"master"`         // master\ 内のファイル名
-	ComfyURL        string        `json:"comfy_url"`
-	ComfyDir        string        `json:"comfy_dir"`
-	AiToolkit       string        `json:"ai_toolkit"`
-	TaggerThreshold float64       `json:"tagger_threshold"`
-	TaggerGPU       bool          `json:"tagger_gpu"`
-	Thresholds      Thresholds    `json:"thresholds"`
-	MasterGen       MasterGen     `json:"master_gen"`
-	TriggerRegister string        `json:"trigger_register"`  // LoraManager に登録する語: trigger（トリガーのみ）/ with_fixed（トリガー＋髪色・瞳を、1 つの項目で）
-	CharPrompt      string        `json:"char_prompt"`       // キャラクターのプロンプト（まとめて入力）
-	CharPromptSplit string        `json:"char_prompt_split"` // 最後にグループへ振り分けた時点の内容
+	HairHue            string        `json:"hair_color"` // black / brown ... （判定は明るさ中心）
+	EyeHue             float64       `json:"eye_hue"`    // 0〜360
+	Rules              []Rule        `json:"rules"`
+	Outfits            []Outfit      `json:"outfits"`
+	Gen                GenSettings   `json:"gen"`
+	Train              TrainSettings `json:"train"`
+	Nodes              NodeMap       `json:"nodes"`
+	Target             int           `json:"target"`         // 規定枚数
+	MaxOutfitPct       int           `json:"max_outfit_pct"` // 1つの衣装の上限（%）
+	BaseLora           string        `json:"base_lora"`      // 既存の土台 LoRA（空なら1段階目で作る）
+	Master             string        `json:"master"`         // master\ 内のファイル名
+	ComfyURL           string        `json:"comfy_url"`
+	ComfyDir           string        `json:"comfy_dir"`
+	AiToolkit          string        `json:"ai_toolkit"`
+	TaggerThreshold    float64       `json:"tagger_threshold"`
+	TaggerGPU          bool          `json:"tagger_gpu"`
+	Thresholds         Thresholds    `json:"thresholds"`
+	MasterGen          MasterGen     `json:"master_gen"`
+	TriggerRegister    string        `json:"trigger_register"`     // LoraManager に登録する語: trigger（トリガーのみ）/ with_fixed（トリガー＋髪色・瞳を、1 つの項目で）
+	AllowBlockMismatch bool          `json:"allow_block_mismatch"` // 対応づけのノードを使うため、ブロック数の警告を出さない
+	CharPrompt         string        `json:"char_prompt"`          // キャラクターのプロンプト（まとめて入力）
+	CharPromptSplit    string        `json:"char_prompt_split"`    // 最後にグループへ振り分けた時点の内容
 }
 
 // 実績のあるしきい値（設計書 5.1）
@@ -191,13 +193,14 @@ type State struct {
 }
 
 type Workspace struct {
-	lastBak  time.Time
-	LoadWarn string // 開くときに起きた、注意すべきこと（壊れたファイルの退避など）
-	cache    map[string]cacheItem
-	mu       sync.Mutex
-	Dir      string
-	P        *Project
-	S        *State
+	VerifyCkpt string // 検証に使うチェックポイント（保存しない。空ならプロジェクトの）
+	lastBak    time.Time
+	LoadWarn   string // 開くときに起きた、注意すべきこと（壊れたファイルの退避など）
+	cache      map[string]cacheItem
+	mu         sync.Mutex
+	Dir        string
+	P          *Project
+	S          *State
 }
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -384,7 +387,11 @@ func (w *Workspace) Logf(format string, a ...any) {
 		w.S.Log = w.S.Log[len(w.S.Log)-400:]
 	}
 	w.mu.Unlock()
-	if f, err := os.OpenFile(w.path("logs", "tool.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	lp := w.path("logs", "tool.log")
+	if st, err := os.Stat(lp); err == nil && st.Size() > 4<<20 { // 際限なく増えないように
+		_ = os.Rename(lp, lp+".old")
+	}
+	if f, err := os.OpenFile(lp, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
 		f.WriteString(line + "\n")
 		f.Close()
 	}

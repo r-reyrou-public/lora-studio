@@ -491,6 +491,7 @@ func (p *Project) Sanitize() {
 	clampInt(&p.Train.Rank, 1, 256)
 	clampInt(&p.Train.Alpha, 1, 256)
 	clampInt(&p.Train.Repeats, 1, 1000)
+	clampInt(&p.Train.Blocks, 0, 256)
 	if p.Train.LR <= 0 || p.Train.LR > 1 {
 		p.Train.LR = 2e-4
 	}
@@ -529,7 +530,10 @@ func crashLogPath() string {
 func logCrash(r any) {
 	p := crashLogPath()
 	_ = os.MkdirAll(filepath.Dir(p), 0o755)
-	if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+	if st, err := os.Stat(p); err == nil && st.Size() > 1<<20 { // 際限なく増えないように、1MB を超えたら、古い記録を 1 つだけ残して入れ替える
+		_ = os.Rename(p, p+".old")
+	}
+	if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		fmt.Fprintf(f, "%s panic: %v\n%s\n\n", time.Now().Format("2006-01-02 15:04:05"), r, debug.Stack())
 		f.Close()
 	}

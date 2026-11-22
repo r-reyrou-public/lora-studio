@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,7 +84,9 @@ type App struct {
 	trigAt       time.Time
 	trigRoot     string
 	pickBusy     bool
-	deployBusy   bool
+	deployBusy   atomic.Bool
+	baseBusy     atomic.Bool
+	editorsReset atomic.Bool
 	vTask        *Task
 	verifyLoras  string
 	verifyRows   []VerifyRow
@@ -157,6 +160,9 @@ func newTheme() *material.Theme {
 // ---------- 部品 ----------
 
 func (a *App) editor(key, initial string, single bool) *widget.Editor {
+	if a.editorsReset.Swap(false) {
+		a.editors = nil
+	}
 	if a.editors == nil {
 		a.editors = map[string]*widget.Editor{}
 	}

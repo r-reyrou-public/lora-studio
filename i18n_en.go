@@ -527,3 +527,75 @@ func init() {
 		enDict[k] = v
 	}
 }
+
+func init() {
+	for k, v := range map[string]string{
+		"safetensors のヘッダーが不正です": "The safetensors header is invalid.",
+		"このチェックポイントは %d ブロックです（Anima-Base と同じ構造）。Base で学習した LoRA が、正しく効きます":                                                                                   "This checkpoint has %d blocks (same structure as Anima-Base). LoRAs trained on Base work correctly.",
+		"このチェックポイントは %d ブロックです（Anima-Base は %d）。Base で学習した LoRA は、ブロックの番号がずれて、正しく効きません。28 ブロックのチェックポイントを使うか、ComfyUI の Anima の対応づけノード（Anima Remap など）を使ってください": "This checkpoint has %d blocks (Anima-Base has %d). A LoRA trained on Base has misaligned block indices and will not work correctly. Use a 28-block checkpoint, or a ComfyUI Anima remap node (e.g. Anima Remap).",
+		"警告: %s": "Warning: %s",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"このチェックポイントは %d ブロックです。対応づけを使う設定のため、警告しません":   "This checkpoint has %d blocks. No warning, because you set that a remap is used.",
+		"対応づけのノード（Anima Remap など）を使うので、ブロック数の警告を出さない": "I use a remap node (e.g. Anima Remap), so do not warn about block counts",
+		"チェックポイントの構造": "Checkpoint structure",
+		"見つかったチェックポイント: %d 個。押すと、上の欄に入ります。[28] は Anima-Base と同じ構造で、Base で学習した LoRA が正しく効きます。":  "Found %d checkpoints. Press one to fill the field above. [28] has the same structure as Anima-Base, so LoRAs trained on Base work correctly.",
+		"検証に使うチェックポイント（空ならプロジェクトのもの）":                                                          "Checkpoint for verification (empty = the project's)",
+		"検証に使ったチェックポイント: %s（%d ブロック）":                                                          "Checkpoint used for verification: %s (%d blocks)",
+		"注意: Anima-Base は %d ブロックです。構造が違うと、LoRA が正しく効かず、結果が弱く見えます。28 ブロックのチェックポイントでも、検証してください": "Note: Anima-Base has %d blocks. If the structure differs, the LoRA does not work correctly and the result looks weak. Verify on a 28-block checkpoint as well.",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"LoRA の学習の土台": "the LoRA's training base",
+		"LoRA（%s）":    "LoRA (%s)",
+		"このチェックポイントは %d ブロックです（LoRA の学習の土台のブロック数が分からないため、一致の判定はしません）":                                                   "This checkpoint has %d blocks (the LoRA's training-base block count is unknown, so no match is judged).",
+		"このチェックポイントは %d ブロックです（%s と同じ構造。LoRA が正しく効きます）":                                                                 "This checkpoint has %d blocks (same structure as %s; the LoRA works correctly).",
+		"このチェックポイントは %d ブロックで、%s は %d ブロックです。対応づけを使う設定のため、警告しません":                                                       "This checkpoint has %d blocks and %s has %d. No warning, because you set that a remap is used.",
+		"%d ブロックのチェックポイントを使うか、ComfyUI の Anima の対応づけノード（Anima Remap など）を使ってください":                                         "Use a %d-block checkpoint, or a ComfyUI Anima remap node (e.g. Anima Remap).",
+		"%d ブロックの土台で学習した LoRA を使うか、LoRA を %d ブロックの土台で学習し直してください（または、対応づけノードを使います）":                                      "Use a LoRA trained on a %d-block base, or retrain the LoRA on a %d-block base (or use a remap node).",
+		"このチェックポイントは %d ブロックですが、%s は %d ブロックです。ブロックの番号がずれて、LoRA が正しく効きません。%s":                                           "This checkpoint has %d blocks but %s has %d. The block indices are misaligned and the LoRA will not work correctly. %s",
+		"見つかったチェックポイント: %d 個。押すと、上の欄に入ります。[数字] は DiT のブロック数で、✓ は LoRA の学習の土台と同じ構造です（%d ブロック）。":                          "Found %d checkpoints. Press one to fill the field above. [number] is the DiT block count; ✓ means the same structure as the LoRA's training base (%d blocks).",
+		"注意: この LoRA は %d ブロックの土台向けです。構造が違うと、LoRA が正しく効かず、結果が弱く見えます。%d ブロックのチェックポイントでも、検証してください":                        "Note: this LoRA is for a %d-block base. If the structure differs, the LoRA does not work correctly and the result looks weak. Verify on a %d-block checkpoint as well.",
+		"学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）":                                                           "DiT block count of the training base (0 = derive from the base model; Anima-Base = 28)",
+		"現在の判定: %d ブロック。生成に使うチェックポイントと、この数が同じだと、LoRA が正しく効きます（違うと、ブロックの番号がずれます）。拡張版（40・52 ブロック）を土台に学習する場合は、その数を入れてください": "Current value: %d blocks. If the checkpoint you generate with has the same count, the LoRA works correctly (otherwise block indices are misaligned). If you train on an expanded base (40/52 blocks), enter that count.",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"生成に使うチェックポイントのブロック数を調べられないため、合わせ方を決められません（チェックポイントを選んでください）":                                          "The block count of the checkpoint to generate with is unknown, so how to match cannot be decided (choose a checkpoint).",
+		"生成用チェックポイントは %d ブロックです（学習の土台のブロック数が分からないため、変換の要否は決められません）":                                            "The generation checkpoint has %d blocks (the training base's block count is unknown, so whether conversion is needed cannot be decided).",
+		"生成用チェックポイントも、学習の土台も、%d ブロックです。変換は要りません":                                                               "Both the generation checkpoint and the training base have %d blocks. No conversion is needed.",
+		"生成用チェックポイントは %d ブロック、学習の土台は %d ブロックです。対応づけを使う設定のため、自動の変換はしません":                                        "The generation checkpoint has %d blocks and the training base %d. No automatic conversion, because you set that a remap is used.",
+		"生成用チェックポイントは %d ブロック、学習の土台は %d ブロックです。学習は %d ブロックの土台で行い、完了後に、%d ブロック用の LoRA に自動で変換します":                "The generation checkpoint has %d blocks and the training base %d. Training runs on the %d-block base, and afterwards the LoRA is converted automatically for %d blocks.",
+		"生成用チェックポイントは %d ブロック、学習の土台は %d ブロックで、土台のほうが大きいため、変換できません。%d ブロックの土台で学習するか、%d ブロック以上のチェックポイントを使ってください": "The generation checkpoint has %d blocks and the training base %d; the base is larger, so conversion is impossible. Train on a %d-block base, or use a checkpoint with %d blocks or more.",
+		"生成に使うチェックポイントが、見つかりません":                                     "The checkpoint to generate with was not found.",
+		"ブロック数を調べられません（チェックポイント %d、LoRA %d）":                         "Cannot determine block counts (checkpoint %d, LoRA %d).",
+		"%s は、すでに %d ブロック向けです":                                       "%s is already for %d blocks.",
+		"LoRA（%d ブロック向け）を、それより小さいチェックポイント（%d ブロック）向けには、変換できません":      "A LoRA for %d blocks cannot be converted for a smaller checkpoint (%d blocks).",
+		"%d ブロック → %d ブロックに変換しました（基準: %s、類似度 平均 %.3f / 最小 %.3f）: %s": "Converted %d blocks -> %d blocks (reference: %s, similarity mean %.3f / min %.3f): %s",
+		"変換したファイルを読めません: %s":                                         "Cannot read the converted file: %s",
+		"テンソルがありません: %s":                                             "Tensor not found: %s",
+		"未対応の型です: %s":                                                "Unsupported dtype: %s",
+		"このチェックポイントから、ブロックの重みを読めません":                                 "Cannot read block weights from this checkpoint.",
+		"基準のチェックポイントに、ブロック %d がありません":                                "The reference checkpoint has no block %d.",
+		"基準のブロック %d に、よく似たブロックが、対象の中に見つかりません（類似度 %.2f）。系統が違うチェックポイントの可能性があります": "No block in the target resembles reference block %d (similarity %.2f). The checkpoints may belong to different lineages.",
+		"基準のブロック %d と %d が、対象の同じブロック（%d）に対応しました。対応づけを決められません":                  "Reference blocks %d and %d map to the same target block (%d). Cannot decide the mapping.",
+		"基準にできる %d ブロックのチェックポイントが、ComfyUI の checkpoints フォルダにありません":            "There is no %d-block checkpoint in ComfyUI's checkpoints folder to use as a reference.",
+		"LoRA のブロック %d が、対応づけの表にありません":                                         "LoRA block %d is not in the mapping table.",
+		"付け替えで、キーが重なりました: %s":                                                  "Keys collided during remapping: %s",
+	} {
+		enDict[k] = v
+	}
+}

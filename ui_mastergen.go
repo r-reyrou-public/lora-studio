@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"path/filepath"
+	"sort"
 
 	"gioui.org/layout"
 	"gioui.org/unit"
@@ -25,6 +27,8 @@ func (a *App) masterGenItems() []layout.Widget {
 		vgap(6),
 		a.pathlessField("チェックポイント", "mg.ckpt", &p.Gen.Checkpoint, "Anima\\...safetensors"),
 		a.colored(checkpointHelp, colGray),
+		a.checkpointStatusLabel(),
+		a.check("対応づけのノード（Anima Remap など）を使うので、ブロック数の警告を出さない", "mg.allowblk", &p.AllowBlockMismatch),
 		a.row(a.btnW("mg.listck", "ComfyUI から一覧を取得", func() { a.fetchCheckpoints() })),
 		a.checkpointList(),
 		vgap(4),
@@ -113,24 +117,50 @@ func (a *App) checkpointList() layout.Widget {
 	a.mu.Lock()
 	cks := append([]string(nil), a.ckpts...)
 	a.mu.Unlock()
-	if len(cks) == 0 {
+	if len(cks) == 0 || a.ws == nil {
 		return func(gtx C) D { return D{} }
 	}
+	// 28 ブロック（Anima-Base と同じ構造）を先頭に。Base で学習した LoRA が、そのまま効く
+	p := a.ws.P
+	type item struct {
+		name string
+		b    int
+	}
+	var items []item
+	for _, c := range cks {
+		items = append(items, item{c, p.BlocksOf(c)})
+	}
+	ref := p.TrainBlocks() // LoRA の学習の土台と同じ構造のものを、先頭に
+	sort.SliceStable(items, func(i, j int) bool {
+		gi, gj := ref > 0 && items[i].b == ref, ref > 0 && items[j].b == ref
+		return gi && !gj
+	})
 	var rows []layout.Widget
-	rows = append(rows, a.label(Tf("見つかったチェックポイント: %d 個。押すと、上の欄に入ります。", len(cks))))
-	max := len(cks)
-	if max > 12 {
-		max = 12
+	rows = append(rows, a.label(Tf("見つかったチェックポイント: %d 個。押すと、上の欄に入ります。[数字] は DiT のブロック数で、✓ は LoRA の学習の土台と同じ構造です（%d ブロック）。", len(cks), ref)))
+	max := len(items)
+	if max > 14 {
+		max = 14
 	}
 	for i := 0; i < max; i++ {
-		name := cks[i]
-		rows = append(rows, a.btnW(fmt.Sprintf("mg.pick.%d", i), name, func() {
+		it := items[i]
+		label := it.name
+		switch {
+		case it.b > 0 && ref > 0 && it.b == ref:
+			label = fmt.Sprintf("[%d ✓] %s", it.b, it.name)
+		case it.b > 0 && ref > 0:
+			label = fmt.Sprintf("[%d ⚠] %s", it.b, it.name)
+		case it.b > 0:
+			label = fmt.Sprintf("[%d] %s", it.b, it.name)
+		}
+		name := it.name
+		rows = append(rows, a.btnW(fmt.Sprintf("mg.pick.%d", i), label, func() {
 			a.ws.P.Gen.Checkpoint = name
 			a.setEditor("mg.ckpt", name)
+			a.setEditor("g.ckpt", name)
 		}))
 	}
-	if len(cks) > max {
-		rows = append(rows, a.label(Tf("ほか %d 個（上の欄に、名前を書いてください）", len(cks)-max)))
+	if len(items) > max {
+		rows = append(rows, a.label(Tf("ほか %d 個（上の欄に、名前を書いてください）", len(items)-max)))
 	}
 	return a.col(rows...)
 }
@@ -157,6 +187,9 @@ func (a *App) fetchCheckpoints() {
 
 func (a *App) startMasterGen() {
 	w := a.ws
+	if b, msg, good := w.CheckpointStatus(); b > 0 && !good {
+		a.setStatus("警告: %s", msg) // 止めはしない（対応づけのノードを使う場合もある）
+	}
 	t := a.mTask
 	if _, _, _, _, _, r, _ := t.Snap(); r {
 		return
@@ -194,4 +227,28 @@ func (a *App) useCandidate(path string) {
 func (a *App) deleteCandidate(path string) {
 	_ = removeFile(path)
 	delete(a.images, path)
+}
+
+// チェックポイントの構造（ブロック数）が、LoRA の学習の土台と合っているかの表示
+func (a *App) checkpointStatusLabel() layout.Widget {
+	return func(gtx C) D {
+		if a.ws == nil {
+			return D{}
+		}
+		b, msg, lv := a.ws.P.StatusOf(a.ws.P.Gen.Checkpoint)
+		if b == 0 {
+			return D{}
+		}
+		return a.colored(msg, levelColor(lv))(gtx)
+	}
+}
+
+func levelColor(lv ckLevel) color.NRGBA {
+	switch lv {
+	case ckOK:
+		return colOK
+	case ckWarn:
+		return colWarn
+	}
+	return colGray
 }

@@ -90,6 +90,8 @@ func (a *App) pageOutfits(gtx C) []layout.Widget {
 	items = append(items, a.cardW("生成条件",
 		a.field("チェックポイント", "g.ckpt", &g.Checkpoint, "Anima\\...safetensors", 1),
 		a.colored(checkpointHelp, colGray),
+		a.checkpointStatusLabel(),
+		a.check("対応づけのノード（Anima Remap など）を使うので、ブロック数の警告を出さない", "g.allowblk", &p.AllowBlockMismatch),
 		a.intField("ステップ数", "g.steps", &g.Steps),
 		a.floatField("cfg", "g.cfg", &g.CFG),
 		a.intField("シードの基準", "g.seed", &g.SeedBase),
@@ -260,6 +262,9 @@ func (a *App) stage2Loras() []LoraSel {
 
 func (a *App) startStage1() {
 	w := a.ws
+	if b, msg, good := w.CheckpointStatus(); b > 0 && !good {
+		a.setStatus("警告: %s", msg) // 止めはしない（対応づけのノードを使う場合もある）
+	}
 	if w.P.SyncCharPrompt() {
 		a.resetEditors()
 	}
@@ -294,6 +299,9 @@ func (a *App) startStage1() {
 
 func (a *App) startGenerate(n int) {
 	w := a.ws
+	if b, msg, good := w.CheckpointStatus(); b > 0 && !good {
+		a.setStatus("警告: %s", msg) // 止めはしない（対応づけのノードを使う場合もある）
+	}
 	w.P.Sanitize()
 	if n > 5000 {
 		n = 5000 // 巨大な数で、いつまでも終わらなくならないように

@@ -52,6 +52,11 @@ for the next character.
   loss graph, and survives closing the app.
 - **Deploy**: copy finished LoRAs into ComfyUI and register them in LoraManager. The registered word is one chip:
   the trigger only, or *trigger + hair colour + eyes* (never the hairstyle, so changing the hairstyle does not clash).
+- **Checkpoint structure check**: Anima comes in 28-block (Base), 40-block and 52-block variants whose block indices are shifted,
+  so a LoRA trained on Base does not work correctly on the larger ones. The tool reads the checkpoint's safetensors header,
+  shows its block count (and sorts checkpoints matching the LoRA's training base first), and warns only when it differs from the base the LoRA was trained on (28 for Anima-Base by default; configurable, and read from the LoRA file during verification).
+- **Automatic block matching**: the tool checks block counts beforehand. If the LoRA's training base is smaller than the checkpoint you generate with (e.g. trained on 28 blocks, generating on 40), it trains on the base as usual and, when training finishes, converts the LoRA automatically (`<name>_blk40.safetensors`) by mapping each original block to its position in the larger checkpoint via weight similarity (CLI: `-remap`). Both files are deployed. If no matching reference checkpoint is found, it says so instead of guessing.
+- **Metadata scrub**: when a LoRA is deployed to ComfyUI, its safetensors metadata is reduced to an allow-list (format, version, name, base model, step count, hashes); anything that could identify you (folder paths, user/host name, e-mail addresses, training settings, dataset captions/folder names) is removed from the deployed copy. Weights are untouched and the original training output is left as is. Check any file with `lorastudio_cli.exe -audit <file>` (add `-scrub` to clean it).
 - **Verification**: generates strongly coloured outfit prompts with "trigger only" and "trigger + hair colour + eyes"
   using the same seeds, judges them with the tagger, and recommends which words to register.
 - **Environment check** on startup with one-click setup for the tagging environment.
@@ -176,6 +181,10 @@ Optional environment variables for tests that use your own files:
 - `LORASTUDIO_TEST_TRAINLOG` — an ai-toolkit training log.
 
 Extra command-line arguments are folders of sample images for the face / eye measurement test.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version (v0.9 adds automatic block matching, metadata scrubbing and many bug fixes).
 
 ## Limitations
 

@@ -1,4 +1,4 @@
 package main
 
 // アプリのバージョン
-const appVersion = "0.8"
+const appVersion = "0.9"

@@ -17,8 +17,12 @@ func (a *App) verifyItems(saved []string) []layout.Widget {
 	}
 	if a.verifyLoras == "" && len(saved) > 0 {
 		var names []string
+		suffix := ""
+		if pl := a.ws.P.BlockPlan(); pl.NeedRemap && pl.Possible {
+			suffix = fmt.Sprintf("_blk%d", pl.Target) // 変換したものを、検証する
+		}
 		for _, f := range saved {
-			names = append(names, "Anima/"+strings.TrimSuffix(filepath.Base(f), ".safetensors"))
+			names = append(names, "Anima/"+strings.TrimSuffix(filepath.Base(f), ".safetensors")+suffix)
 		}
 		a.verifyLoras = strings.Join(names, "\n")
 	}
@@ -28,6 +32,8 @@ func (a *App) verifyItems(saved []string) []layout.Widget {
 		a.label("検証には、LoRA が ComfyUI（LoraManager）に配置・登録されていることと、「衣装・生成設定」の有効な衣装プロンプト（最大 4 つ）が要ります。"),
 		vgap(4),
 		a.field("検証する LoRA", "v.loras", &a.verifyLoras, "Anima/名前（1 行に 1 つ）", 3),
+		a.field("検証に使うチェックポイント（空ならプロジェクトのもの）", "v.ckpt", &w.VerifyCkpt, "Anima\\...safetensors", 1),
+		a.verifyCkptLabel(),
 		vgap(4),
 		a.row(a.btnW("v.run", "検証生成を実行", func() { a.startVerify() }), a.btnW("v.stop", "停止", func() { a.vTask.Cancel() })),
 	))
@@ -50,6 +56,13 @@ func (a *App) verifyItems(saved []string) []layout.Widget {
 				_ = a.ws.Save()
 				a.setStatus("登録する語を切り替えました")
 			}))
+		}
+		if len(a.verifyRows) > 0 && a.verifyRows[0].Ckpt != "" {
+			b := a.ws.P.BlocksOf(a.verifyRows[0].Ckpt)
+			rows = append(rows, a.label(Tf("検証に使ったチェックポイント: %s（%d ブロック）", a.verifyRows[0].Ckpt, b)))
+			if ref := a.ws.P.LoraBlocksByName(a.verifyRows[0].LoRA); b > 0 && ref > 0 && b != ref && !a.ws.P.AllowBlockMismatch {
+				rows = append(rows, a.colored(Tf("注意: この LoRA は %d ブロックの土台向けです。構造が違うと、LoRA が正しく効かず、結果が弱く見えます。%d ブロックのチェックポイントでも、検証してください", ref, ref), colWarn))
+			}
 		}
 		rows = append(rows, a.label(Tf("画像: %s", w.verifyDir())))
 		items = append(items, a.cardW("検証の結果", rows...))
@@ -89,4 +102,44 @@ func (a *App) startVerify() {
 		t.Finish(err)
 		a.invalidate()
 	}()
+}
+
+// 検証に使うチェックポイントの構造の表示。検証する LoRA のブロック数と比べる（固定の 28 ではない）
+func (a *App) verifyCkptLabel() layout.Widget {
+	return func(gtx C) D {
+		if a.ws == nil {
+			return D{}
+		}
+		p := a.ws.P
+		name := a.ws.VerifyCkpt
+		if name == "" {
+			name = p.Gen.Checkpoint
+		}
+		var lines []layout.FlexChild
+		for _, ln := range strings.Split(a.verifyLoras, "\n") {
+			ln = strings.TrimSpace(ln)
+			if ln == "" {
+				continue
+			}
+			ref := p.LoraBlocksByName(ln)
+			what := Tf("LoRA（%s）", ln)
+			if ref == 0 {
+				ref, what = p.TrainBlocks(), T("LoRA の学習の土台")
+			}
+			b, msg, lv := p.StatusAgainst(name, ref, what)
+			if b == 0 {
+				continue
+			}
+			lines = append(lines, layout.Rigid(a.colored(msg, levelColor(lv))))
+			if len(lines) >= 3 { // 多いときは、先頭の 3 件だけ
+				break
+			}
+		}
+		if len(lines) == 0 {
+			if b, msg, lv := p.StatusOf(name); b > 0 {
+				lines = append(lines, layout.Rigid(a.colored(msg, levelColor(lv))))
+			}
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, lines...)
+	}
 }

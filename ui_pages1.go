@@ -15,7 +15,8 @@ import (
 
 // ---------- 共通の入力部品 ----------
 
-func (a *App) resetEditors() { a.editors = nil }
+// 別の goroutine からも呼ばれるので、実際の破棄は、画面を描く側（editor）で行う
+func (a *App) resetEditors() { a.editorsReset.Store(true) }
 
 func (a *App) field(label, key string, val *string, hint string, lines int) layout.Widget {
 	e := a.editor(key, *val, lines <= 1)

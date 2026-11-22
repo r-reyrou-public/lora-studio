@@ -71,6 +71,7 @@ func verifyCLI(args []string) int {
 		fmt.Println("開けません:", err)
 		return 1
 	}
+	w.VerifyCkpt = os.Getenv("LORASTUDIO_VERIFY_CKPT")
 	t := &Task{}
 	t.Start("検証", len(args[1:])*8)
 	err = w.RunVerify(NewComfy(w.P.ComfyURL), NewTaggerEnv(), args[1:], t)
@@ -85,4 +86,57 @@ func verifyCLI(args []string) int {
 	_, msg := RecommendRegister(sum)
 	fmt.Println(msg)
 	return 0
+}
+
+// remapCLI: LoRA を、チェックポイントのブロック数向けに変換する（試験・スクリプト用）。
+// 使い方: -remap <LoRA のファイル> <ComfyUI のフォルダ> <チェックポイントの名前（例: Anima\\x.safetensors）>
+func remapCLI(args []string) int {
+	if len(args) < 3 {
+		fmt.Println("使い方: lorastudio_cli.exe -remap <LoRA のファイル> <ComfyUI のフォルダ> <チェックポイントの名前>")
+		return 2
+	}
+	w := &Workspace{Dir: os.TempDir(), P: NewProject("remap", "remap"), S: &State{Images: map[string]*ImgState{}}}
+	w.P.ComfyDir, w.P.Gen.Checkpoint = args[1], args[2]
+	dst, info, err := w.ConvertForTarget(args[0])
+	if err != nil {
+		fmt.Println("失敗:", err)
+		return 1
+	}
+	fmt.Println(info)
+	fmt.Println("出力:", dst)
+	return 0
+}
+
+// auditCLI: LoRA のメタデータに、個人に結びつきうる項目が無いかを調べる。-scrub を付けると、取り除く
+// 使い方: -audit <LoRA のファイル> [-scrub]
+func auditCLI(args []string) int {
+	if len(args) < 1 {
+		fmt.Println("使い方: lorastudio_cli.exe -audit <LoRA のファイル> [-scrub]")
+		return 2
+	}
+	if len(args) > 1 && args[1] == "-scrub" {
+		removed, err := ScrubLoRA(args[0])
+		if err != nil {
+			fmt.Println("失敗:", err)
+			return 1
+		}
+		fmt.Println("取り除いた項目:", len(removed))
+		for _, r := range removed {
+			fmt.Println("  -", r)
+		}
+		return 0
+	}
+	f, err := AuditLoRA(args[0])
+	if err != nil {
+		fmt.Println("失敗:", err)
+		return 1
+	}
+	if len(f) == 0 {
+		fmt.Println("問題となるメタデータは、ありません")
+		return 0
+	}
+	for _, r := range f {
+		fmt.Println("  -", r)
+	}
+	return 1
 }
