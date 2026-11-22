@@ -1,58 +1,158 @@
 # LoRA Studio
 
-A Windows GUI tool (Go + [Gio](https://gioui.org)) that automates the manual workflow of building a character LoRA
-for the **Anima** model with **ComfyUI** and **ai-toolkit** (12 GB VRAM target).
+**English** | [日本語](README.ja.md)
 
-Anima 系モデル向けのキャラクター LoRA 作成（ComfyUI + ai-toolkit、VRAM 12GB 想定）を、GUI にまとめたツールです。
+A Windows desktop tool that automates building a **character LoRA** for the **Anima** image model,
+using **ComfyUI** for image generation and **ai-toolkit** for training. It is written in Go with the
+[Gio](https://gioui.org) GUI toolkit and targets a single consumer GPU (12 GB VRAM).
 
-## Features / 機能
+It turns a hand-made workflow — set up a master image, generate a varied dataset, weed out bad images,
+write captions, train, deploy — into one guided, resumable application.
 
-- Per-character projects (resume where you left off) / キャラごとのプロジェクト（前回の続きから再開）
-- Master image → settings extracted from the ComfyUI prompt embedded in the PNG / マスター画像の埋め込みプロンプトから設定を取得
-- Two-stage method: base LoRA (1000 steps) → outfit-diverse dataset → main training / 2 段階方式
-- Exclusion rules as editable data (tag checks via WD tagger, anime-face detection for eye measurements) / 除外ルール（設定データ）
-- Visual review screen (original size, keyboard driven) / 目視選別の画面
-- Caption builder with switchable groups (hair / eyes / body …) / キャプションのグループ設定
-- Training launcher with progress and loss graph / 学習の起動と進捗表示
-- Deploy to ComfyUI and register in LoraManager / ComfyUI への配置と LoraManager への登録
-- Light / dark / follow-system theme, Japanese / English UI, window position memory, INI settings
+> **Status:** early version. It works end to end on the author's setup, but expect rough edges.
+> See [Limitations](#limitations).
 
-## Requirements / 必要なもの
+## Why
 
-- Windows 10/11, Go 1.22+ (to build)
-- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (API reachable) with the Anima checkpoint and
-  ComfyUI-Lora-Manager (and `comfyui-advancedliveportrait` for the base stage)
-- [ai-toolkit](https://github.com/ostris/ai-toolkit) with a working PyTorch/CUDA environment
-- Python 3.10–3.13 (the tool can create a dedicated tagger environment for you)
+Training a character LoRA that keeps its hair and eye colour no matter what outfit is prompted is mostly
+dataset work: many outfits with strong colours, no animal ears, no odd eyes, no stray inner hair colour,
+consistent captions. LoRA Studio encodes those lessons as rules you can edit, so the process is repeatable
+for the next character.
 
-Models and licenses are your responsibility; nothing here redistributes model files.
+## Features
 
-## Build / ビルド
+- **Per-character projects** that resume where you left off (`project.json` + `state.json`).
+- **Master image import**: reads the ComfyUI prompt embedded in a PNG and extracts the character tags,
+  style, negative prompt, LoRA stack and sampler settings.
+- **Two-stage method**
+  1. *Base*: expression / angle / lighting variations of the master (via LivePortrait) → a short base LoRA.
+  2. *Main*: outfit-diverse images generated with the base LoRA → filtered → trained from scratch
+     (the base images are kept in the final dataset).
+- **Outfit-driven generation**: paste outfit prompts, the tool varies pose and background and caps how
+  much of the dataset one outfit may take.
+- **Exclusion rules stored as data** (enable/disable, thresholds, tags, negative/positive additions):
+  animal ears, inner hair colour, odd eyes, dark eyes, missing bangs, large bust, nudity/underwear/swimwear,
+  off-model body type. Add your own tag rules in the UI.
+- **Automatic filtering** using the [WD tagger](https://huggingface.co/SmilingWolf/wd-swinv2-tagger-v3)
+  (ONNX, CPU by default) plus anime-face detection for simple eye measurements. Suspicious images go to a
+  *needs check* queue instead of being dropped silently; auto-excluded images can be restored one by one.
+- **Visual review screen**: one image at a time at original size, keyboard driven, with undo.
+- **Caption builder** with switchable groups (hair / eyes / body / face / skin / free tags). Eye tags are
+  dropped automatically for closed-eye images; background colour is named from the actual image.
+- **Trigger-word management**: validation, warnings for common words / Danbooru tags / duplicates, and
+  automatic caption rewriting when you rename it.
+- **Training launcher** that runs ai-toolkit as a detached process, reads its log for progress, ETA and a
+  loss graph, and survives closing the app.
+- **Deploy**: copy finished LoRAs into ComfyUI and register them in LoraManager.
+- **Environment check** on startup with one-click setup for the tagging environment.
+- Light / dark / follow-system theme, **Japanese / English UI**, adjustable text size, remembered window
+  position and size, settings in a plain **INI** file.
+
+## Requirements
+
+- Windows 10 / 11, an NVIDIA GPU (12 GB VRAM or more recommended).
+- [ComfyUI](https://github.com/comfyanonymous/ComfyUI) reachable over its HTTP API, with:
+  - an Anima-family checkpoint,
+  - [ComfyUI-Lora-Manager](https://github.com/willmiao/ComfyUI-Lora-Manager),
+  - `comfyui-advancedliveportrait` (only needed for the base stage).
+- [ai-toolkit](https://github.com/ostris/ai-toolkit) with a working PyTorch + CUDA environment.
+- Python 3.10 – 3.13 on `PATH` (used to create the tagging environment).
+- Go 1.24 or newer, to build from source.
+
+Model files and their licenses are your responsibility. This repository does not redistribute any model.
+
+## Build
 
 ```bat
 build.bat
 ```
 
-Produces `lorastudio.exe` (GUI) and `lorastudio_cli.exe` (`-selftest`, `-install-tagger`).
-Start with `start_lorastudio.bat`.
+This produces:
 
-## Settings / 設定
+- `lorastudio.exe` — the GUI (no console window),
+- `lorastudio_cli.exe` — console build for `-selftest` and `-install-tagger`.
 
-`%APPDATA%\LoRAStudio\settings.ini` (created on first run):
+Start the GUI with `start_lorastudio.bat` or by running `lorastudio.exe`. The `helpers\` folder must stay
+next to the executable.
+
+## First run
+
+1. Open **Environment** and set the ComfyUI URL / folder and the ai-toolkit folder. Press **Re-check**.
+2. If the tagger is missing, press **Install**. It creates a dedicated Python virtual environment inside
+   `tagger_env\` (it never touches the ai-toolkit environment) and downloads the WD tagger model
+   (~450 MB) and an anime-face cascade.
+3. Go to **Home**, create a project (name + trigger word).
+4. **Master & Features**: choose a master PNG made in ComfyUI, review the extracted tags, pick which
+   groups go into captions.
+5. **Exclusion Rules** and **Outfits & Generation**: adjust rules, paste 3–4 strongly coloured outfit prompts.
+6. **Generate & Filter**: generate the base set, filter it, then train the base LoRA on the
+   **Training** page (or point to an existing LoRA as the base).
+7. Generate outfit images, filter, and do the **Visual Review** until you reach the target count.
+8. Run the main training, then use **Done** to copy the prompt prefix and deploy the LoRA.
+
+Review keys: `→`/`←` next/previous, `A`/`Enter` accept, `D`/`Delete` reject, `Ctrl+Z` undo,
+`F` fit/1:1, mouse wheel or `+`/`-` zoom, drag to pan.
+
+## Settings
+
+Stored in `%APPDATA%\LoRAStudio\settings.ini`, created on first run:
 
 ```ini
 [general]
-lang=ja            ; ja | en
-theme=system       ; system | light | dark
+lang=en              ; ja | en
+theme=system         ; system | light | dark
+text_size=14
 root=C:\Users\you\LoRAStudio\projects
+last_project=
+open_last=true
+remember_window=true
 
 [paths]
 comfy_url=http://127.0.0.1:8188
 comfy_dir=C:\path\to\ComfyUI
 ai_toolkit=C:\path\to\ai-toolkit
+
+[window]
+x=100
+y=100
+width=1280
+height=860
+maximized=false
+valid=true
 ```
 
-Paths for ComfyUI and ai-toolkit can also be set on the **Environment** page.
+Lines starting with `;` or `#` are comments. The same options are available on the **Settings** page.
+
+## Project layout
+
+```text
+<projects root>\<character>\
+├─ project.json          settings: features, trigger word, rules, outfits, generation/training options
+├─ state.json            progress: image states, review cursor, undo stack
+├─ master\               the master image and its extracted workflow
+├─ stage1\               base images and training data
+├─ stage2\
+│  ├─ generated\         everything the generator produced
+│  ├─ accepted\          images you accepted
+│  ├─ rejected_auto\     auto-excluded images (restorable)
+│  └─ rejected_manual\   images you rejected
+├─ loras\                trained LoRAs (final and intermediate steps)
+└─ logs\                 tool and training logs
+```
+
+Copying the folder elsewhere is enough to move a project.
+
+## How filtering works
+
+Each generated image is tagged with the WD tagger. Each enabled rule then looks at the tag confidences:
+
+- at or above the rule's **auto-exclude** threshold → excluded (restorable),
+- at or above its **needs-check** threshold → shown first in the review queue.
+
+Two measurements complement the tags: an eye-pair comparison (hue / saturation / brightness difference
+inside the detected face) and a check for a different colour next to dark hair. Both are heuristics, so they
+only *flag* images for review. The thresholds ship with defaults tuned on a small set of real images and can
+be edited on the **Exclusion Rules** page.
 
 ## Self-test
 
@@ -60,14 +160,27 @@ Paths for ComfyUI and ai-toolkit can also be set on the **Environment** page.
 lorastudio_cli.exe -selftest
 ```
 
-Optional environment variables for tests that need your own files:
-`LORASTUDIO_TEST_MASTER` (a ComfyUI-made PNG), `LORASTUDIO_TEST_TRAINLOG` (an ai-toolkit log);
-extra arguments are folders of sample images.
+Optional environment variables for tests that use your own files:
 
-## Status
+- `LORASTUDIO_TEST_MASTER` — a ComfyUI-made PNG with an embedded prompt,
+- `LORASTUDIO_TEST_TRAINLOG` — an ai-toolkit training log.
 
-Early version. Eye measurement is a simple heuristic: it sends suspicious images to "needs check"
-instead of excluding them automatically.
+Extra command-line arguments are folders of sample images for the face / eye measurement test.
+
+## Limitations
+
+- Windows only (window placement and process handling use Win32).
+- Eye measurement is a simple heuristic; dark-eye detection relies on tags only and the measurement is
+  disabled by default.
+- Whether trigger-word-only captions (no hair / eye tags) beat captions with those tags has not been
+  verified for every character; the caption groups are switchable so you can compare.
+- No automatic quality evaluation of the trained LoRA yet; comparing outputs at fixed seeds is manual.
+- The UI strings are translated by a dictionary; untranslated strings fall back to Japanese.
+
+## Contributing
+
+Issues and pull requests are welcome. Please run `lorastudio_cli.exe -selftest` and `go vet ./...`
+before submitting, and keep personal paths, e-mail addresses and tokens out of commits.
 
 ## License
 

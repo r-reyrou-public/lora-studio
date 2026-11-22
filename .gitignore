@@ -1,5 +1,7 @@
 *.exe
+*.exe~
 *.log
 tagger_env/
 *.tmp
 dbg_test.go
+dist/

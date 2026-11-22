@@ -322,7 +322,7 @@ var enDict = map[string]string{
 	"完成した LoRA": "Finished LoRAs",
 	"使う側の注意":    "Notes for using it",
 	"LoraManager の TriggerWord Toggle の出力は、末尾にカンマが付きません。":                                                                        "The TriggerWord Toggle output of LoraManager has no trailing comma.",
-	"ワークフローの StringConcatenate の delimiter を「, 」（カンマ＋半角スペース）にしないと、トリガーワードが次の語とくっつきます（例: mychar01anime）。":                           "Unless the StringConcatenate delimiter in the workflow is \", \" (comma + space), the trigger word sticks to the next word (e.g. mychar01anime).",
+	"ワークフローの StringConcatenate の delimiter を「, 」（カンマ＋半角スペース）にしないと、トリガーワードが次の語とくっつきます（例: mychar01anime）。":                         "Unless the StringConcatenate delimiter in the workflow is \", \" (comma + space), the trigger word sticks to the next word (e.g. mychar01anime).",
 	"手作業で登録する場合: LoRA を loras\\Anima に置く → LoraManager を全件再スキャン → .metadata.json に base_model=Anima と trainedWords を書く → 再スキャン。": "Manual registration: put the LoRA in loras\\Anima → full LoraManager rescan → write base_model=Anima and trainedWords into .metadata.json → rescan.",
 	"このキャラを「完了」にする":                                       "Mark this character as done",
 	"エラー: 配置する LoRA がありません":                               "Error: there is no LoRA to deploy.",

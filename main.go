@@ -42,7 +42,7 @@ func main() {
 		SetLang(set.Lang)
 		pathDefaults = PathDefaults{ComfyURL: set.ComfyURL, ComfyDir: set.ComfyDir, AiToolkit: set.AiToolkit}
 		w := new(app.Window)
-		w.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")), app.Size(unit.Dp(1280), unit.Dp(860)))
+		w.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")+" v"+appVersion), app.Size(unit.Dp(1280), unit.Dp(860)))
 		a := &App{win: w, th: newTheme(), root: set.Root, tagger: NewTaggerEnv(), set: set,
 			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}}
 		a.list.Axis = layout.Vertical
@@ -72,7 +72,7 @@ func (a *App) applyAppearance() {
 	a.th.Palette.Bg, a.th.Palette.Fg = a.pal.Card, a.pal.Fg
 	a.th.TextSize = unit.Sp(a.set.TextSize)
 	SetLang(a.set.Lang)
-	a.win.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")))
+	a.win.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール") + " v" + appVersion))
 	a.invalidate()
 }
 
