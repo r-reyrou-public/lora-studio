@@ -65,7 +65,8 @@ type App struct {
 	bools   map[string]*widget.Bool
 	lists   map[string]*widget.List
 
-	genTask, anaTask, instTask, s1Task *Task
+	genTask, anaTask, instTask, s1Task, mTask *Task
+	ckpts                                     []string
 
 	images  map[string]*imgEntry
 	status  string
@@ -76,13 +77,23 @@ type App struct {
 	train   trainState
 	rulesUI rulesState
 
-	set       Settings
-	hwnd      uintptr
-	hwndAt    time.Time
-	placeDone bool
-	lastPlace WinPlace
-	setMsg    string
-	pal       Palette
+	set          Settings
+	picked       map[string]string
+	trigCache    []string
+	trigAt       time.Time
+	trigRoot     string
+	pickBusy     bool
+	deployBusy   bool
+	vTask        *Task
+	verifyLoras  string
+	verifyRows   []VerifyRow
+	verifyLoaded bool
+	hwnd         uintptr
+	hwndAt       time.Time
+	placeDone    bool
+	lastPlace    WinPlace
+	setMsg       string
+	pal          Palette
 
 	envP    *Project
 	comfyOK bool
@@ -90,6 +101,7 @@ type App struct {
 }
 
 type imgEntry struct {
+	msg  string // 読み込めなかった理由
 	op   paint.ImageOp
 	w, h int
 	ok   bool
@@ -305,6 +317,18 @@ func pickFolder(title string) string {
 	return runPS(ps)
 }
 
+// 開始位置つきのフォルダ選択（エクスプローラーのダイアログ）
+func pickFolderFrom(title, start string) string {
+	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	init := ""
+	if st, err := os.Stat(start); err == nil && st.IsDir() {
+		init = "$d.SelectedPath='" + esc(start) + "';"
+	}
+	ps := "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description='" + esc(T(title)) + "'; $d.ShowNewFolderButton=$true; " + init +
+		" if($d.ShowDialog() -eq 'OK'){[Console]::OutputEncoding=[Text.Encoding]::UTF8; Write-Output $d.SelectedPath}"
+	return runPS(ps)
+}
+
 func runPS(script string) string {
 	cmd := exec.Command("powershell", "-NoProfile", "-STA", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"+script)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -338,6 +362,10 @@ func (a *App) loadImage(path string) *imgEntry {
 				break
 			}
 		}
+	}
+	if err := checkImageSize(path); err != nil {
+		e.msg = err.Error()
+		return e
 	}
 	f, err := os.Open(path)
 	if err != nil {

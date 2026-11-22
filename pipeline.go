@@ -76,6 +76,9 @@ func (w *Workspace) SetMaster(src string) (MasterInfo, error) {
 	if err != nil {
 		return MasterInfo{}, err
 	}
+	if err := ValidateMasterGraph(cp, w.P.Nodes); err != nil { // 他人から受け取った画像のワークフローを、そのまま ComfyUI に投入しない
+		return MasterInfo{}, err
+	}
 	dst := w.path("master", filepath.Base(src))
 	if err := copyFile(src, dst); err != nil {
 		return MasterInfo{}, err
@@ -118,8 +121,8 @@ var (
 
 // マスターの特徴文を、グループに振り分ける（あとで画面で直せる）
 func splitFeatures(text string, prev Features) Features {
-	f := Features{UseHair: true, UseEyes: true, UseBody: prev.UseBody, UseFace: prev.UseFace, UseSkin: prev.UseSkin, UseFree: prev.UseFree}
-	var hair, eyes, body, face, skin, free []string
+	f := Features{UseHairColor: prev.UseHairColor, UseHairStyle: prev.UseHairStyle, UseEyes: prev.UseEyes, UseBody: prev.UseBody, UseFace: prev.UseFace, UseSkin: prev.UseSkin, UseFree: prev.UseFree}
+	var hairC, hairS, eyes, body, face, skin, free []string
 	for _, t := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '\n' }) {
 		t = strings.TrimSpace(t)
 		if t == "" {
@@ -131,7 +134,11 @@ func splitFeatures(text string, prev Features) Features {
 		case eyeTagRe.MatchString(plain) && !faceTagRe.MatchString(strings.ReplaceAll(plain, "eyebrow", "")) || regexp.MustCompile(`(?i)eyes$`).MatchString(plain):
 			eyes = append(eyes, plain)
 		case hairTagRe.MatchString(plain):
-			hair = append(hair, plain)
+			if isHairColorTag(plain) {
+				hairC = append(hairC, plain)
+			} else {
+				hairS = append(hairS, plain)
+			}
 		case bodyTagRe.MatchString(plain):
 			body = append(body, plain)
 		case skinTagRe.MatchString(plain):
@@ -142,7 +149,8 @@ func splitFeatures(text string, prev Features) Features {
 			free = append(free, plain)
 		}
 	}
-	f.Hair, f.Eyes, f.Body = strings.Join(hair, ", "), strings.Join(eyes, ", "), strings.Join(body, ", ")
+	f.HairColor, f.HairStyle = strings.Join(hairC, ", "), strings.Join(hairS, ", ")
+	f.Eyes, f.Body = strings.Join(eyes, ", "), strings.Join(body, ", ")
 	f.Face, f.Skin, f.Free = strings.Join(face, ", "), strings.Join(skin, ", "), strings.Join(free, ", ")
 	return f
 }
@@ -153,7 +161,14 @@ func (w *Workspace) MasterPrompt() (ComfyPrompt, error) {
 		return nil, Te("マスター画像が未設定です")
 	}
 	var cp ComfyPrompt
-	return cp, json.Unmarshal(b, &cp)
+	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF}), &cp); err != nil {
+		return nil, err
+	}
+	// 保存してあるワークフローも、使う前に、毎回点検する（あとから書き換えられていても、動かさない）
+	if err := ValidateMasterGraph(cp, w.P.Nodes); err != nil {
+		return nil, err
+	}
+	return cp, nil
 }
 
 // ---------- 生成 ----------
@@ -250,6 +265,10 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 		for i := 0; i < plan[name]; i++ {
 			seed++
 			g := GenJob{Outfit: name, OutfitText: strings.TrimSpace(text), Seed: seed, Loras: loras}
+			// 髪型のバリエーション（髪色・瞳は固定のまま、髪型だけを変える）
+			if hs := w.P.Gen.HairStyles; len(hs) > 0 && rnd.Intn(100) >= w.P.Gen.BaseStylePct {
+				g.HairStyle = hs[rnd.Intn(len(hs))]
+			}
 			if len(w.P.Gen.Poses) > 0 {
 				g.Pose = w.P.Gen.Poses[rnd.Intn(len(w.P.Gen.Poses))]
 			}
@@ -262,6 +281,15 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 	}
 	rnd.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
 	t.Set(0, len(all), "ComfyUI に投入中")
+	defer func() { // 途中で失敗したときに、結果のない「待ち」を残さない
+		w.mu.Lock()
+		for k, im := range w.S.Images {
+			if im.Status == "queued" && im.Rel == "" {
+				delete(w.S.Images, k)
+			}
+		}
+		w.mu.Unlock()
+	}()
 	for _, g := range all {
 		if t.Cancelled() {
 			break
@@ -272,11 +300,12 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 		}
 		jobs = append(jobs, job{id, Tf("s%d_%s_%d.png", stage, slug(g.Outfit), g.Seed), g.Outfit})
 		w.mu.Lock()
-		w.S.Images[jobs[len(jobs)-1].base] = &ImgState{File: jobs[len(jobs)-1].base, Outfit: g.Outfit, Status: "queued", Stage: stage, Seed: g.Seed}
+		w.S.Images[jobs[len(jobs)-1].base] = &ImgState{File: jobs[len(jobs)-1].base, Outfit: g.Outfit, Status: "queued", Stage: stage, Seed: g.Seed, HairStyle: g.HairStyle}
 		w.mu.Unlock()
 	}
 	done := 0
 	pending := append([]job(nil), jobs...)
+	sw := &stallWatch{}
 	for len(pending) > 0 {
 		if t.Cancelled() {
 			break
@@ -311,6 +340,9 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 			done++
 		}
 		pending = rest
+		if len(rest) > 0 && sw.check(c, len(rest)) {
+			return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", len(rest))
+		}
 		t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
 	}
 	_ = w.Save()
@@ -319,7 +351,7 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 
 // ---------- 自動判定（タグ → 測定 → ルール → キャプション） ----------
 
-func (w *Workspace) ImgPath(im *ImgState) string { return w.path(filepath.FromSlash(im.Rel)) }
+func (w *Workspace) ImgPath(im *ImgState) string { return w.relPath(im.Rel) }
 
 func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 	var todo []*ImgState
@@ -368,7 +400,7 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 		if m != nil && m.Note != "" {
 			im.Measure = m.Note
 		}
-		im.Caption = BuildCaption(w.P, keep, BackgroundName(paths[i]))
+		im.Caption = BuildCaption(w.P, keep, BackgroundName(paths[i]), im.HairStyle)
 		w.mu.Unlock()
 		if v.Status == StAutoRejected {
 			w.moveImage(im, "rejected_auto")
@@ -386,7 +418,10 @@ func (w *Workspace) moveImage(im *ImgState, folder string) {
 	if im.Rel == "" {
 		return
 	}
-	old := w.path(filepath.FromSlash(im.Rel))
+	old := w.relPath(im.Rel)
+	if old == "" || !plainFileName(im.File) {
+		return
+	}
 	dstRel := filepath.ToSlash(filepath.Join("stage2", folder, im.File))
 	if strings.HasPrefix(im.Rel, "stage1/") {
 		return
@@ -394,7 +429,10 @@ func (w *Workspace) moveImage(im *ImgState, folder string) {
 	if im.Rel == dstRel {
 		return
 	}
-	dst := w.path(filepath.FromSlash(dstRel))
+	dst := w.relPath(dstRel)
+	if dst == "" {
+		return
+	}
 	if err := os.Rename(old, dst); err != nil {
 		return
 	}
@@ -501,7 +539,9 @@ func (w *Workspace) AcceptedFiles() []string {
 	var out []string
 	for _, im := range w.S.Images {
 		if im.Status == StAccepted {
-			out = append(out, w.path(filepath.FromSlash(im.Rel)))
+			if p := w.relPath(im.Rel); p != "" {
+				out = append(out, p)
+			}
 		}
 	}
 	sort.Strings(out)
@@ -516,7 +556,7 @@ func (w *Workspace) RebuildCaptions() {
 		if im.Tags == nil || im.Rel == "" {
 			continue
 		}
-		im.Caption = BuildCaption(w.P, im.Tags, BackgroundName(w.path(filepath.FromSlash(im.Rel))))
+		im.Caption = BuildCaption(w.P, im.Tags, BackgroundName(w.relPath(im.Rel)), im.HairStyle)
 	}
 }
 

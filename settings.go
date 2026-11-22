@@ -28,6 +28,7 @@ type Settings struct {
 	ComfyURL    string   `json:"comfy_url"`
 	ComfyDir    string   `json:"comfy_dir"`
 	AiToolkit   string   `json:"ai_toolkit"`
+	AllowNodes  string   `json:"allow_node_classes"` // 利用者が、自分の責任で許可する ComfyUI のノードの種類（カンマ区切り）
 	Win         WinPlace `json:"window"`
 }
 

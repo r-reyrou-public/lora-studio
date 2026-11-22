@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -73,11 +72,24 @@ func (a *App) pageOutfits(gtx C) []layout.Widget {
 		}), a.btnW("o.save", "保存", func() { _ = w.Save(); a.setStatus("保存しました") })),
 	))
 	g := &p.Gen
+	hs := strings.Join(g.HairStyles, "\n")
+	items = append(items, a.cardW("髪型のバリエーション（髪色・瞳は固定のまま、髪型だけを変える）",
+		a.label("髪型を変えた画像を混ぜると、髪型がトリガーに吸収されず、あとから髪型を変えやすくなります。1 行に 1 つ書きます。生成した画像は、その髪型のタグをキャプションに書きます。"),
+		a.field("髪型の一覧", "g.hairstyles", &hs, "ponytail", 6),
+		a.intField("元の髪型（バリエーションなし）の割合（%）", "g.basepct", &g.BaseStylePct),
+	))
+	g.HairStyles = nil
+	for _, l := range strings.Split(hs, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			g.HairStyles = append(g.HairStyles, l)
+		}
+	}
 	bg := strings.Join(g.Backgrounds, ", ")
 	po := strings.Join(g.Poses, ", ")
 	cks := ""
 	items = append(items, a.cardW("生成条件",
 		a.field("チェックポイント", "g.ckpt", &g.Checkpoint, "Anima\\...safetensors", 1),
+		a.colored(checkpointHelp, colGray),
 		a.intField("ステップ数", "g.steps", &g.Steps),
 		a.floatField("cfg", "g.cfg", &g.CFG),
 		a.intField("シードの基準", "g.seed", &g.SeedBase),
@@ -197,7 +209,7 @@ func (a *App) pageGen(gtx C) []layout.Widget {
 	var keys []string
 	w.mu.Lock()
 	for k, im := range w.S.Images {
-		if im.Status == StAutoRejected {
+		if im != nil && im.Status == StAutoRejected {
 			keys = append(keys, k)
 		}
 	}
@@ -207,12 +219,13 @@ func (a *App) pageGen(gtx C) []layout.Widget {
 		var rows []layout.Widget
 		for _, k := range keys {
 			k := k
-			w.mu.Lock()
-			im := w.S.Images[k]
+			im, ok := w.Img(k)
+			if !ok {
+				continue
+			}
 			rule, rel := im.Rule, im.Rel
-			w.mu.Unlock()
 			rows = append(rows, a.row(func(gtx C) D {
-				e := a.loadImage(w.path(filepath.FromSlash(rel)))
+				e := a.loadImage(w.relPath(rel))
 				gtx.Constraints.Max = image.Pt(gtx.Dp(unit.Dp(90)), gtx.Dp(unit.Dp(110)))
 				return fitImage(gtx, e, 1)
 			}, a.label(k+"  "+rule), a.btnW("rs."+k, "戻す", func() { w.RestoreAuto(k) })))
@@ -247,6 +260,9 @@ func (a *App) stage2Loras() []LoraSel {
 
 func (a *App) startStage1() {
 	w := a.ws
+	if w.P.SyncCharPrompt() {
+		a.resetEditors()
+	}
 	t := a.s1Task
 	if _, _, _, _, _, r, _ := t.Snap(); r {
 		return
@@ -261,6 +277,7 @@ func (a *App) startStage1() {
 	}
 	t.Start("土台の生成", 26)
 	go func() {
+		defer handlePanic()
 		err := w.GenerateStage1(t, py)
 		if err == nil {
 			t.Set(26, 26, "完了")
@@ -277,6 +294,13 @@ func (a *App) startStage1() {
 
 func (a *App) startGenerate(n int) {
 	w := a.ws
+	w.P.Sanitize()
+	if n > 5000 {
+		n = 5000 // 巨大な数で、いつまでも終わらなくならないように
+	}
+	if w.P.SyncCharPrompt() {
+		a.resetEditors()
+	}
 	t := a.genTask
 	if _, _, _, _, _, r, _ := t.Snap(); r {
 		return
@@ -288,6 +312,7 @@ func (a *App) startGenerate(n int) {
 	loras := a.stage2Loras()
 	t.Start("衣装入りの生成", n)
 	go func() {
+		defer handlePanic()
 		err := w.GenerateOutfits(c, n, loras, 2, t)
 		if err != nil {
 			a.setStatus("エラー: %s", err)
@@ -308,6 +333,7 @@ func (a *App) startAnalyze(t *Task) {
 	}
 	t.Start("判定", 0)
 	go func() {
+		defer handlePanic()
 		err := w.AnalyzeNew(a.tagger, t)
 		if err != nil {
 			a.setStatus("エラー: %s", err)
@@ -342,20 +368,11 @@ func (a *App) pageReview(gtx C) D {
 	if !r.inited {
 		r.zoom, r.fit, r.inited = 1, false, true
 	}
-	// 判定待ちの一覧（要確認が先頭）
-	w.rebuildOrder()
-	var queue []string
-	w.mu.Lock()
-	for _, k := range w.S.Order {
-		if im := w.S.Images[k]; im != nil && (im.Status == StReview || im.Status == StPending) {
-			queue = append(queue, k)
-		}
-	}
-	total := len(w.S.Order)
-	w.mu.Unlock()
+	// 判定待ちの一覧（要確認が先頭）。画面は、複製だけを見る（作業の側が、同時に書き換えても、落ちない）
+	queue, total := w.ReviewQueue()
 	acc, rej, _, rev, pend := w.Counts()
-	// 現在の画像
-	if r.key == "" || w.S.Images[r.key] == nil || (w.S.Images[r.key].Status != StReview && w.S.Images[r.key].Status != StPending) {
+	cur, curOK := w.Img(r.key)
+	if r.key == "" || !curOK || (cur.Status != StReview && cur.Status != StPending) {
 		if len(queue) > 0 {
 			r.key = queue[0]
 		} else {
@@ -456,7 +473,7 @@ func (a *App) pageReview(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(trH6(a.th, Tf("%s  採用 %d / 規定 %d  除外 %d", pr, acc, w.P.Target, rej)).Layout),
 				layout.Rigid(func(gtx C) D {
-					if rev > 0 && r.key != "" && w.S.Images[r.key].Status == StReview {
+					if im, ok := w.Img(r.key); rev > 0 && ok && im.Status == StReview {
 						return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, a.colored("★ 要確認の画像です（髪の周辺・瞳など、怪しい点があります）", colWarn))
 					}
 					return D{}
@@ -474,8 +491,14 @@ func (a *App) pageReview(gtx C) D {
 			}
 			return a.card(gtx, "", trH6(a.th, msg).Layout)
 		}
-		im := w.S.Images[r.key]
-		e := a.loadImage(w.ImgPath(im))
+		im, ok := w.Img(r.key)
+		if !ok {
+			return D{}
+		}
+		e := a.loadImage(w.ImgPathOf(im))
+		if !e.ok && e.msg != "" {
+			return a.card(gtx, "", a.colored(e.msg, colErr))
+		}
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Flexed(1, func(gtx C) D {
 				size := gtx.Constraints.Max

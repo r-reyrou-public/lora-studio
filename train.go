@@ -20,7 +20,7 @@ func (w *Workspace) TrainYAML(name, datasetDir string, steps int) string {
 	if save <= 0 || save > steps {
 		save = steps // 最終のみ
 	}
-	esc := func(s string) string { return strings.ReplaceAll(s, `\`, `\\`) }
+	esc := yamlEsc
 	return Tf(`---
 job: extension
 config:
@@ -84,8 +84,8 @@ config:
 meta:
   name: "[name]"
   version: '1.0'
-`, name, esc(w.path("loras", "_train")), p.Trigger, p.Train.Rank, p.Train.Alpha, save, esc(datasetDir),
-		res[0], res[1], steps, p.Train.LR, p.Train.BaseModel, steps+1)
+`, esc(name), esc(w.path("loras", "_train")), esc(p.Trigger), p.Train.Rank, p.Train.Alpha, save, esc(datasetDir),
+		res[0], res[1], steps, p.Train.LR, esc(p.Train.BaseModel), steps+1)
 }
 
 // データセット（画像＋キャプション）を ai-toolkit が読める形で置く
@@ -129,6 +129,15 @@ func copyFile(src, dst string) error {
 
 // 学習を別プロセスで起動する（ツールを閉じても続く）。ログは logs\train_<name>.log
 func (w *Workspace) StartTraining(name, yamlText string, comfyModels string) (string, error) {
+	if w.TrainingAliveNow(name) {
+		return "", Te("この名前の学習が、すでに動いています（%s）。止めてから、始めてください", name)
+	}
+	w.invalidateCache("alive:" + name)
+	if old, err := w.ArchiveOldOutput(name); err != nil {
+		return "", err
+	} else if old != "" {
+		w.Logf("以前の学習の出力を、別の名前に移しました: %s", filepath.Base(old))
+	}
 	cfg := w.path("logs", name+".yaml")
 	if err := os.WriteFile(cfg, []byte(yamlText), 0o644); err != nil {
 		return "", err
@@ -170,110 +179,20 @@ type TrainProgress struct {
 
 var progRe = regexp.MustCompile(`(\d+)/(\d+) \[([\d:]+)<([\d:?]+), +([\d.]+)(s/it|it/s).*?(?:lr: ([0-9.e+-]+))? ?(?:loss: ([0-9.e+-]+))?\]`)
 
-func ReadTrainProgress(logPath string) TrainProgress {
-	var tp TrainProgress
-	b, err := os.ReadFile(logPath)
-	if err != nil {
-		return tp
-	}
-	s := strings.ReplaceAll(string(b), "\r", "\n")
-	lines := strings.Split(s, "\n")
-	for i := len(lines) - 1; i >= 0 && i > len(lines)-60; i-- {
-		if m := progRe.FindStringSubmatch(lines[i]); m != nil {
-			tp.Step, _ = strconv.Atoi(m[1])
-			tp.Total, _ = strconv.Atoi(m[2])
-			tp.Elapsed, tp.Remain = m[3], m[4]
-			v, _ := strconv.ParseFloat(m[5], 64)
-			if m[6] == "it/s" && v > 0 {
-				v = 1 / v
-			}
-			tp.SecPerIt = v
-			tp.LR, _ = strconv.ParseFloat(m[7], 64)
-			tp.Loss, _ = strconv.ParseFloat(m[8], 64)
-			break
+// yamlEsc: YAML の二重引用符の中に入れても、構造を壊さない文字列にする（改行・引用符・制御文字で、設定を書き換えられないように）
+func yamlEsc(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '"':
+			b.WriteString(`\"`)
+		case r < 0x20 || r == 0x7f || r == 0x2028 || r == 0x2029:
+			// 制御文字は、捨てる
+		default:
+			b.WriteRune(r)
 		}
 	}
-	if strings.Contains(s, "Traceback (most recent call last)") && tp.Step < tp.Total {
-		tp.Err = "学習がエラーで止まりました。ログを確認してください"
-	}
-	if tp.Total > 0 && tp.Step >= tp.Total {
-		tp.Done = true
-	}
-	return tp
-}
-
-// 損失の履歴（グラフ用）。ログ全体から拾って間引く
-func ReadLossSeries(logPath string, maxPts int) []float64 {
-	b, err := os.ReadFile(logPath)
-	if err != nil {
-		return nil
-	}
-	s := strings.ReplaceAll(string(b), "\r", "\n")
-	var out []float64
-	last := -1
-	for _, ln := range strings.Split(s, "\n") {
-		if m := progRe.FindStringSubmatch(ln); m != nil && m[8] != "" {
-			st, _ := strconv.Atoi(m[1])
-			if st == last {
-				continue
-			}
-			last = st
-			v, _ := strconv.ParseFloat(m[8], 64)
-			out = append(out, v)
-		}
-	}
-	if len(out) > maxPts {
-		// 移動平均で間引く
-		k := len(out) / maxPts
-		var o2 []float64
-		for i := 0; i+k <= len(out); i += k {
-			sum := 0.0
-			for _, v := range out[i : i+k] {
-				sum += v
-			}
-			o2 = append(o2, sum/float64(k))
-		}
-		out = o2
-	}
-	return out
-}
-
-// 学習が動いているか（pid ファイル）
-func (w *Workspace) TrainingAlive(name string) bool {
-	b, err := os.ReadFile(w.path("logs", name+".pid"))
-	if err != nil {
-		return false
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	if pid <= 0 {
-		return false
-	}
-	out, err := hidden(exec.Command("tasklist", "/FI", Tf("PID eq %d", pid), "/NH")).Output()
-	return err == nil && strings.Contains(string(out), strconv.Itoa(pid))
-}
-
-func (w *Workspace) StopTraining(name string) {
-	b, err := os.ReadFile(w.path("logs", name+".pid"))
-	if err != nil {
-		return
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	if pid > 0 {
-		c := exec.Command("taskkill", "/PID", strconv.Itoa(pid), "/T", "/F")
-		hideWindow(c)
-		c.Run()
-	}
-}
-
-// 保存済みのチェックポイント（出力フォルダにあるもの）
-func (w *Workspace) SavedLoras(name string) []string {
-	dir := filepath.Join(w.path("loras", "_train"), name)
-	ents, _ := os.ReadDir(dir)
-	var out []string
-	for _, e := range ents {
-		if strings.HasSuffix(e.Name(), ".safetensors") {
-			out = append(out, filepath.Join(dir, e.Name()))
-		}
-	}
-	return out
+	return b.String()
 }

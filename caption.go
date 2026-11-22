@@ -10,6 +10,8 @@ import (
 
 // ---------- トリガーワードの検査 ----------
 
+var genericFragments = map[string]bool{"char": true, "chara": true, "character": true, "girl": true, "boy": true, "woman": true, "man": true, "anime": true, "lora": true, "test": true, "sample": true, "my": true}
+
 var commonWords = map[string]bool{
 	"girl": true, "boy": true, "red": true, "blue": true, "green": true, "black": true, "white": true, "pink": true, "hair": true,
 	"eyes": true, "solo": true, "woman": true, "man": true, "dress": true, "smile": true, "long": true, "short": true, "face": true,
@@ -30,6 +32,12 @@ func CheckTrigger(trigger string, vocab map[string]bool, others []string) []stri
 	for _, o := range others {
 		if strings.EqualFold(o, trigger) {
 			w = append(w, Tf("他のプロジェクトで「%s」が使われています", trigger))
+			break
+		}
+	}
+	for _, piece := range strings.FieldsFunc(l, func(r rune) bool { return r == '_' || r == '-' || (r >= '0' && r <= '9') }) {
+		if genericFragments[piece] {
+			w = append(w, Tf("「%s」は、一般的な語の断片（%s）を含みます。モデルがすでに意味を知っているため、結びつきが弱くなることがあります（以前の学習では、弱かった）。学習して、比べて確かめてください", trigger, piece))
 			break
 		}
 	}
@@ -160,7 +168,7 @@ func median(a []float64) float64 {
 // BuildCaption: <トリガー>, 1girl, solo, <キャラのタグ>, <画像の見た目のタグ>, <背景>
 // 画像の見た目のタグは WD タグから作る（服・ポーズ・表情・視点）。
 // 髪・瞳に関するタグは、グループのスイッチで決めるため、WD 側からは入れない。
-func BuildCaption(p *Project, tags map[string]float64, bg string) string {
+func BuildCaption(p *Project, tags map[string]float64, bg string, style ...string) string {
 	f := p.Features
 	closed := tags["closed_eyes"] > 0.5 || tags["closed eyes"] > 0.5
 	parts := []string{p.Trigger, "1girl", "solo"}
@@ -169,7 +177,12 @@ func BuildCaption(p *Project, tags map[string]float64, bg string) string {
 			parts = append(parts, plainTags(s))
 		}
 	}
-	add(f.UseHair, f.Hair)
+	add(f.UseHairColor, f.HairColor)
+	if len(style) > 0 && style[0] != "" {
+		add(true, style[0]) // 髪型のバリエーションの画像は、その髪型を書く（元の髪型の語は、入れない）
+	} else {
+		add(f.UseHairStyle, f.HairStyle)
+	}
 	add(f.UseEyes && !closed, f.Eyes) // 目を閉じた画像では、瞳のグループを外す
 	add(f.UseBody, f.Body)
 	add(f.UseFace, f.Face)
@@ -250,22 +263,25 @@ func dedupe(a []string) []string {
 	return out
 }
 
-// 完了画面に出す、コピー用プロンプトの先頭
+// 完了画面に出す、コピー用プロンプトの先頭。LoraManager に登録する語（トリガー、または トリガー＋髪色・瞳）に、
+// 髪型など、キャプションに入れたグループを足す。
 func (p *Project) CopyPrompt() string {
 	f := p.Features
-	parts := []string{p.Trigger, "1girl, solo"}
+	parts := append([]string{}, p.LMTriggerWords()...)
+	parts = append(parts, "1girl, solo")
 	add := func(use bool, s string) {
 		if use && strings.TrimSpace(s) != "" {
 			parts = append(parts, plainTags(s))
 		}
 	}
-	add(f.UseHair, f.Hair)
+	add(f.UseHairColor, f.HairColor)
+	add(f.UseHairStyle, f.HairStyle)
 	add(f.UseEyes, f.Eyes)
 	add(f.UseBody, f.Body)
 	add(f.UseFace, f.Face)
 	add(f.UseSkin, f.Skin)
 	add(f.UseFree, f.Free)
-	return strings.Join(parts, ", ") + ","
+	return strings.Join(dedupe(parts), ", ") + ","
 }
 
 var _ image.Image

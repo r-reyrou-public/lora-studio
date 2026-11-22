@@ -359,3 +359,171 @@ var enDict = map[string]string{
 func init() {
 	enDict["画面の位置と大きさ"] = "Window position and size"
 }
+
+func init() {
+	enDict["ComfyUI のフォルダを選ぶ"] = "Choose the ComfyUI folder"
+	enDict["ai-toolkit のフォルダを選ぶ"] = "Choose the ai-toolkit folder"
+}
+
+func init() { enDict["ホームへ"] = "Go to Home" }
+
+func init() {
+	for k, v := range map[string]string{
+		"マスター画像がまだない場合は、下の「マスター画像を生成する」で作れます。": "If you do not have a master image yet, create one in \"Generate the master image\" below.",
+		"マスター画像を生成する": "Generate the master image",
+		"上の「キャラクターのタグ」「画風とネガティブ」と、LoRA の組み合わせを使って、ComfyUI でマスター画像の候補を作ります。気に入ったものを、マスターに採用できます。": "Uses the character tags, style/negative and LoRA stack set above to make master-image candidates in ComfyUI. Adopt the one you like as the master.",
+		"髪・瞳の色など、キャラの特徴を先に入力してください。ComfyUI を起動しておく必要があります。":                                      "Enter the character features (hair/eye colour etc.) first. ComfyUI must be running.",
+		"ComfyUI から一覧を取得": "Fetch the list from ComfyUI",
+		"見つかったチェックポイント: %d 個。押すと、上の欄に入ります。": "Found %d checkpoints. Press one to fill the field above.",
+		"ほか %d 個（上の欄に、名前を書いてください）":          "%d more (type the name in the field above)",
+		"構図・服・背景": "Composition / outfit / background",
+		"候補の枚数":   "Number of candidates",
+		"幅（px）":   "Width (px)",
+		"高さ（px）":  "Height (px)",
+		"シード（0 なら、毎回ランダム）": "Seed (0 = random each time)",
+		"CLIP の名前": "CLIP name",
+		"VAE の名前":  "VAE name",
+		"LoRA の組み合わせは、「衣装・生成設定」の画面で変えられます。": "Change the LoRA stack on the \"Outfits & Generation\" page.",
+		"候補を生成する":    "Generate candidates",
+		"停止":         "Stop",
+		"マスター候補の生成":  "Generating master candidates",
+		"マスターの候補":    "Master candidates",
+		"これをマスターにする": "Use as master",
+		"候補から消す":     "Remove candidate",
+		"マスターの候補を生成しました。気に入ったものを選んでください":  "Master candidates generated. Pick the one you like.",
+		"マスターに採用しました: %s":                 "Adopted as master: %s",
+		"エラー: ComfyUI に接続できません: %s":       "Error: cannot connect to ComfyUI: %s",
+		"エラー: チェックポイントが見つかりません":           "Error: no checkpoints found",
+		"チェックポイントが未設定です（下の欄で選ぶか、書いてください）": "The checkpoint is not set (choose or type one in the field below).",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"キャラクターのプロンプト": "Character prompt",
+		"このキャラクターの特徴を、プロンプトで入力します（例: black hair, very long hair, blunt bangs, sapphire blue eyes, small breasts, fair skin）。": "Describe the character with prompt tags (e.g. black hair, very long hair, blunt bangs, sapphire blue eyes, small breasts, fair skin).",
+		"髪・瞳・体型・顔・肌の語は、下の「キャラクターのタグ」の各グループに、自動で振り分けます。マスター画像の生成にも、使います。":                                                      "Hair / eyes / body / face / skin tags are sorted into the groups of \"Character tags\" below automatically. The prompt is also used to generate the master image.",
+		"プロンプト":      "Prompt",
+		"グループに振り分ける": "Sort into groups",
+		"キャラクターのプロンプトを、グループに振り分けました":                                                  "Character prompt sorted into groups.",
+		"学習用のベースモデルです（ai-toolkit が読み込む、Hugging Face 上のモデル名）。画像生成用のチェックポイントとは、別のものです。": "Base model for training (the Hugging Face model name that ai-toolkit loads). It is separate from the image-generation checkpoint.",
+		checkpointHelp: "Checkpoint: the image-generation model file (Anima family) that all images are generated with. Choose one from ComfyUI's models\\checkpoints folder. It is used for the master image and the training images (not for LoRA training).",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"固定したい特徴（髪色・瞳）は、「入れない」にします。キャプションに書かないものは、トリガーワードに吸収されます。":                "Features you want fixed (hair colour, eyes): leave them OFF. What is not written in captions is absorbed into the trigger word.",
+		"変えたい特徴（髪型・服・表情）は、「入れる」にします。書いたものは、プロンプトで変えやすくなります（髪型を変えても、トリガーと衝突しません）。": "Features you want to change (hairstyle, outfit, expression): turn them ON. What is written can be changed in the prompt (changing the hairstyle does not clash with the trigger).",
+		"髪色を入れる（固定したい色。通常は外す）": "Include hair colour (colour to fix; normally OFF)",
+		"髪色": "Hair colour",
+		"髪型を入れる（変えたい特徴。通常は入れる）": "Include hairstyle (feature to change; normally ON)",
+		"髪型": "Hairstyle",
+		"瞳を入れる（固定したい色。通常は外す。目を閉じた画像では自動で外す）": "Include eyes (colour to fix; normally OFF; dropped automatically for closed-eye images)",
+		"LoraManager に登録する語": "Words to register in LoraManager",
+		"トリガーワードのチップの内容を選びます。髪型の語は入れないので、髪型を変えても衝突しません。": "Choose what the trigger-word chip contains. No hairstyle words are included, so changing the hairstyle does not clash.",
+		"トリガーのみ":        "Trigger only",
+		"トリガー＋髪色・瞳（保険）": "Trigger + hair colour + eyes (insurance)",
+		"登録される語: %s":    "Words to be registered: %s",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"髪型のバリエーション（髪色・瞳は固定のまま、髪型だけを変える）": "Hairstyle variations (hair colour and eyes stay fixed; only the hairstyle changes)",
+		"髪型を変えた画像を混ぜると、髪型がトリガーに吸収されず、あとから髪型を変えやすくなります。1 行に 1 つ書きます。生成した画像は、その髪型のタグをキャプションに書きます。": "Mixing in images with other hairstyles keeps the hairstyle from being absorbed into the trigger, so it is easier to change later. One per line. Generated images get that hairstyle tag in their caption.",
+		"髪型の一覧": "Hairstyle list",
+		"元の髪型（バリエーションなし）の割合（%）": "Share of the original hairstyle (no variation) (%)",
+		"「%s」は、一般的な語の断片（%s）を含みます。モデルがすでに意味を知っているため、結びつきが弱くなることがあります（以前の学習では、弱かった）。学習して、比べて確かめてください": "\"%s\" contains a common word fragment (%s). The model already knows its meaning, so the binding can be weak (it was weak in an earlier training). Train and compare to check.",
+		"検証（トリガーだけで、髪色・瞳が保たれるか）": "Verification (does the trigger alone keep hair colour and eyes?)",
+		"色の強い衣装のプロンプトで、「トリガーのみ」と「トリガー＋髪色・瞳」を、同じシードで生成して、タグで判定します（髪色・瞳が保たれ、猫耳が出ていないものを合格とします）。": "With strongly coloured outfit prompts, generates \"trigger only\" and \"trigger + hair colour + eyes\" with the same seeds and judges them by tags (pass = hair colour and eyes kept, no animal ears).",
+		"検証には、LoRA が ComfyUI（LoraManager）に配置・登録されていることと、「衣装・生成設定」の有効な衣装プロンプト（最大 4 つ）が要ります。":    "Verification needs the LoRA to be deployed and registered in ComfyUI (LoraManager) and enabled outfit prompts (up to 4) in \"Outfits & Generation\".",
+		"検証する LoRA":          "LoRAs to verify",
+		"Anima/名前（1 行に 1 つ）": "Anima/name (one per line)",
+		"検証生成を実行":            "Run verification",
+		"検証の進み具合":            "Verification progress",
+		"検証":                 "Verification",
+		"検証の結果":              "Verification results",
+		"トリガー＋髪色・瞳":          "Trigger + hair colour + eyes",
+		"%s / %s: 合格 %d / %d（髪色 %d、瞳 %d、猫耳 %d）": "%s / %s: passed %d / %d (hair colour %d, eyes %d, animal ears %d)",
+		"推奨を適用する（登録する語: %s）":                    "Apply recommendation (words to register: %s)",
+		"登録する語を切り替えました":                         "Registration words switched.",
+		"画像: %s": "Images: %s",
+		"エラー: 検証する LoRA がありません": "Error: there is no LoRA to verify.",
+		"検証が終わりました（%d 枚）":       "Verification finished (%d images).",
+		"検証には、有効な衣装プロンプトが要ります（「衣装・生成設定」で、色の強いものを入れてください）":                             "Verification needs enabled outfit prompts (enter strongly coloured ones in \"Outfits & Generation\").",
+		"髪色か瞳の色が未設定のため、判定できません（「マスター・特徴」で入れてください）":                                    "Hair colour or eye colour is not set, so it cannot be judged (enter them in \"Master & Features\").",
+		"トリガーだけで、髪色・瞳が保たれました（最良 %.0f%%）。「トリガーのみ」で登録できます。":                             "The trigger alone kept hair colour and eyes (best %.0f%%). You can register \"Trigger only\".",
+		"トリガーだけでは弱い（最良 %.0f%%）ですが、髪色・瞳を足すと保たれました（%.0f%%）。「トリガー＋髪色・瞳」を勧めます。":           "The trigger alone is weak (best %.0f%%), but adding hair colour and eyes kept them (%.0f%%). \"Trigger + hair colour + eyes\" is recommended.",
+		"どちらも 80%% 未満です（トリガーのみ %.0f%%、トリガー＋髪色・瞳 %.0f%%）。キャプション・データ・トリガーワードの見直しが必要です。": "Both are under 80%% (trigger only %.0f%%, trigger + hair colour + eyes %.0f%%). Review the captions, data and trigger word.",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"画像が大きすぎます（%d × %d）。読み込みを省きました": "The image is too large (%d x %d). Skipped loading it.",
+		"画像が空でした": "The image was empty.",
+		"プロジェクト名が長すぎます（64 文字まで）":                        "The project name is too long (up to 64 characters).",
+		"プロジェクト名に、使えない形です: %s":                          "Invalid project name: %s",
+		"プロジェクト名に、使えない文字があります（ / \\ : * ? \" < > | など）": "The project name contains characters that cannot be used ( / \\ : * ? \" < > | etc.).",
+		"Windows が予約している名前です: %s":                       "This name is reserved by Windows: %s",
+		"project.json を読めません: %s":                       "Cannot read project.json: %s",
+		"state.json が壊れていたため、直前のバックアップ（state.json.bak）から復元しました。壊れたものは %s に退避しました": "state.json was corrupted; restored from the last backup (state.json.bak). The broken file was moved to %s.",
+		"state.json が壊れていたため、退避して、新しく始めました（退避先: %s）":                              "state.json was corrupted; moved it aside and started fresh (moved to: %s).",
+		"この名前の学習が、すでに動いています（%s）。止めてから、始めてください":                                    "A training with this name is already running (%s). Stop it before starting again.",
+		"ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）":  "The ComfyUI queue is empty but %d results never arrived (ComfyUI may have been restarted or the jobs cancelled).",
+		"エラー: 画面の描画で異常が起きました（記録: %s）":                                             "Error: an unexpected problem occurred while drawing the screen (logged to: %s).",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"ワークフローが空です":                   "The workflow is empty.",
+		"ワークフローのノードが多すぎます（%d 個。上限 %d）": "The workflow has too many nodes (%d; limit %d).",
+		"ノード %s の形が不正です":               "Node %s is malformed.",
+		"ノード %s の入力 %s が長すぎます":         "Input %s of node %s is too long.",
+		"ノード %s（%s）の %s が範囲外です（%v）":    "%s of node %s (%s) is out of range (%v).",
+		"このマスター画像のワークフローには、許可していないノードが含まれています: %s。他人から受け取った画像のワークフローは、ComfyUI のカスタムノードのコードを動かす恐れがあるため、取り込みません。信頼できる場合は、settings.ini の [security] allow_node_classes に、ノードの種類を書いてください": "This master image's workflow contains nodes that are not allowed: %s. A workflow from someone else's image could run ComfyUI custom-node code, so it is not imported. If you trust it, add the node types to allow_node_classes under [security] in settings.ini.",
+		"このワークフローは、標準の構成と違います（ノード %s: %s が見つかりません）。ComfyUI で作った、標準のワークフローの画像を使ってください":                                                                                                 "This workflow differs from the standard layout (node %s: %s not found). Use an image made with the standard workflow in ComfyUI.",
+		"ノード %s は、チェックポイントの読み込みではありません（%s）":                               "Node %s is not a checkpoint loader (%s).",
+		"埋め込みのプロンプトが大きすぎます（%d MB）":                                        "The embedded prompt is too large (%d MB).",
+		"project.json のトリガーワードが不正です（%s）。設定ファイルが書き換えられた可能性があります":           "The trigger word in project.json is invalid (%s). The file may have been tampered with.",
+		"プロジェクト名が不正だったため、フォルダ名に直しました":                                     "The project name was invalid; replaced with the folder name.",
+		"マスター画像の指定が不正だったため、外しました":                                         "The master image setting was invalid; removed it.",
+		"学習のベースモデルが、既定と違います（%s）。信頼できるものだけを使ってください（学習のときに、そこからモデルを読み込みます）": "The training base model differs from the default (%s). Use only trusted ones (the model is loaded from there at training time).",
+		"学習のベースモデルが、ローカルのフォルダです（%s）":                                      "The training base model is a local folder (%s).",
+		"学習のベースモデルの指定が不正だったため、既定に戻しました":                                   "The training base model setting was invalid; restored the default.",
+		"%s は、プロジェクトの値ではなく、設定の値を使います":                                     "%s: using the value from settings, not the project's.",
+		"ai-toolkit の場所": "ai-toolkit location",
+		"ComfyUI のフォルダ":  "ComfyUI folder",
+		"ComfyUI の URL は、プロジェクトの値ではなく、設定の値を使います": "ComfyUI URL: using the value from settings, not the project's.",
+		"ComfyUI の URL が不正だったため、既定に戻しました":        "The ComfyUI URL was invalid; restored the default.",
+		"%s が多すぎるため、先頭の %d 件だけを使います":             "Too many %s; using only the first %d.",
+		"衣装": "outfits", "除外ルール": "exclusion rules", "LoRA": "LoRAs", "髪型": "Hairstyle", "背景": "backgrounds", "ポーズ": "poses",
+		"学習に使う画像が少なすぎます（%d 枚）。5 枚以上にしてください":                       "Too few training images (%d). Use at least 5.",
+		"画像を読めません・空です: %s":                                        "Cannot read the image / it is empty: %s",
+		"画像に問題があります（%s）: %s":                                      "Problem with the image (%s): %s",
+		"キャプションが空、または長すぎます: %s":                                   "The caption is empty or too long: %s",
+		"空きディスクが足りません（%.0f GB）。学習には、15 GB 以上が要ります":                "Not enough free disk space (%.0f GB). Training needs at least 15 GB.",
+		"GPU の空きメモリが足りません（%d MB）。ComfyUI や、ほかの GPU を使うものを閉じてください": "Not enough free GPU memory (%d MB). Close ComfyUI and anything else using the GPU.",
+		"以前の学習の出力を、退避できません: %s":                                   "Cannot move the previous training output aside: %s",
+		"以前の学習の出力を、別の名前に移しました: %s":                                "Moved the previous training output to another name: %s",
+		"ログが %s 以上、更新されていません。学習が止まっている可能性があります（GPU の使用率とログを確認し、必要なら「学習を止める」で止めてください）": "The log has not been updated for %s or more. Training may be stuck (check GPU usage and the log; stop it if needed).",
+		"タガーの出力が大きすぎます":      "The tagger output is too large.",
+		"画像が大きすぎます（256MB 超）": "The image is too large (over 256 MB).",
+		"state.json の画像の数が多すぎます（%d）。壊れているか、書き換えられた可能性があります":        "state.json has too many images (%d). It may be corrupted or tampered with.",
+		"state.json の中に、不正な項目が %d 件あったため、取り除きました（プロジェクトの外を指す場所など）": "Removed %d invalid entries from state.json (e.g. paths pointing outside the project).",
+	} {
+		enDict[k] = v
+	}
+}

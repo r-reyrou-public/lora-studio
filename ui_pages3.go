@@ -42,6 +42,7 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 		a.intField("rank", "t.rank", &tr.Rank),
 		a.intField("alpha", "t.alpha", &tr.Alpha),
 		a.field("ベースモデル", "t.base", &tr.BaseModel, "", 1),
+		a.colored("学習用のベースモデルです（ai-toolkit が読み込む、Hugging Face 上のモデル名）。画像生成用のチェックポイントとは、別のものです。", colGray),
 		a.field("既存の土台 LoRA（あれば、1段階目を省けます）", "t.baselora", &p.BaseLora, "例: Anima/my_char_anima_000002000", 1),
 		a.btnW("t.save.b", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
 	))
@@ -93,6 +94,11 @@ func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
 		if tp.Err != "" {
 			ws = append(ws, a.colored(tp.Err, colErr))
 		}
+		if alive && !tp.Done {
+			if d := TrainLogStale(logp); d > 30*time.Minute {
+				ws = append(ws, a.colored(Tf("ログが %s 以上、更新されていません。学習が止まっている可能性があります（GPU の使用率とログを確認し、必要なら「学習を止める」で止めてください）", fmtDur(d)), colWarn))
+			}
+		}
 	}
 	if alive {
 		ws = append(ws, a.btnW("tr.stop."+name, "学習を止める", func() {
@@ -130,20 +136,34 @@ func (a *App) trainFiles(stage int) []string {
 		if stage == 1 && im.Stage != 1 {
 			continue
 		}
-		out = append(out, w.path(filepath.FromSlash(im.Rel)))
+		if p := w.relPath(im.Rel); p != "" {
+			out = append(out, p)
+		}
 	}
 	return out
 }
 
 func (a *App) startTrain(name string, stage, steps int) {
 	w := a.ws
+	w.P.Sanitize()
 	a.train.confirm, a.train.msg = "", ""
 	files := a.trainFiles(stage)
 	go func() {
+		defer handlePanic()
 		c := NewComfy(w.P.ComfyURL)
 		if c.Alive() {
 			_ = c.Free() // ComfyUI のモデルを解放して、VRAM を空ける
 			time.Sleep(3 * time.Second)
+		}
+		if err := w.ValidateDataset(files); err != nil {
+			a.train.msg = err.Error()
+			a.invalidate()
+			return
+		}
+		if err := trainingResourceCheck(w.Dir); err != nil {
+			a.train.msg = err.Error()
+			a.invalidate()
+			return
 		}
 		dir, n, err := w.BuildDataset(stage, files)
 		if err != nil {
@@ -252,9 +272,17 @@ func (a *App) pageDone(gtx C) []layout.Widget {
 		a.label(Tf("出力先: %s", w.path("loras", "_train", s2))),
 		a.label(Tf("ComfyUI への配置先: %s", filepath.Join(p.ComfyDir, "models", "loras", "Anima"))),
 		vgap(4),
-		a.row(a.btnW("d.deploy", "ComfyUI の loras\\Anima に配置し、LoraManager に登録", func() { go a.deployAndRegister(saved) })),
+		a.row(a.btnW("d.deploy", "ComfyUI の loras\\Anima に配置し、LoraManager に登録", func() { go func() { defer handlePanic(); a.deployAndRegister(saved) }() })),
 	)
+	items = append(items, a.cardW("LoraManager に登録する語",
+		a.label("トリガーワードのチップの内容を選びます。髪型の語は入れないので、髪型を変えても衝突しません。"),
+		vgap(4),
+		a.choice("d.reg", p.TriggerRegister, [][2]string{{"trigger", "トリガーのみ"}, {"with_fixed", "トリガー＋髪色・瞳（保険）"}}, func(v string) { p.TriggerRegister = v; _ = w.Save() }),
+		vgap(4),
+		a.label(Tf("登録される語: %s", strings.Join(p.LMTriggerWords(), " / "))),
+	))
 	items = append(items, a.cardW("完成した LoRA", rows...))
+	items = append(items, a.verifyItems(saved)...)
 	items = append(items, a.cardW("使う側の注意",
 		a.colored("LoraManager の TriggerWord Toggle の出力は、末尾にカンマが付きません。", colWarn),
 		a.label("ワークフローの StringConcatenate の delimiter を「, 」（カンマ＋半角スペース）にしないと、トリガーワードが次の語とくっつきます（例: mychar01anime）。"),
@@ -265,6 +293,11 @@ func (a *App) pageDone(gtx C) []layout.Widget {
 }
 
 func (a *App) deployAndRegister(files []string) {
+	if a.deployBusy { // 連打で、配置と登録が、同時に走らないように
+		return
+	}
+	a.deployBusy = true
+	defer func() { a.deployBusy = false }()
 	w := a.ws
 	if len(files) == 0 {
 		a.setStatus("エラー: 配置する LoRA がありません")
@@ -280,7 +313,7 @@ func (a *App) deployAndRegister(files []string) {
 		a.setStatus("配置しました（%d 個）。ComfyUI が未接続のため、LoraManager への登録は手作業です", len(dst))
 		return
 	}
-	if err := registerLoraManager(c, dst, w.P.Trigger); err != nil {
+	if err := registerLoraManager(c, dst, w.P.LMTriggerWords()); err != nil {
 		a.setStatus("配置しました。LoraManager への登録に失敗: %s", err)
 		return
 	}
@@ -289,7 +322,7 @@ func (a *App) deployAndRegister(files []string) {
 }
 
 // LoraManager: 全件再スキャン → 自動作成された .metadata.json に base_model / trainedWords を書く → 再スキャン
-func registerLoraManager(c *Comfy, files []string, trigger string) error {
+func registerLoraManager(c *Comfy, files []string, words []string) error {
 	scan := func() error {
 		r, err := c.Client.Get(c.Base + "/api/lm/loras/scan?full_rebuild=true")
 		if err != nil {
@@ -317,7 +350,7 @@ func registerLoraManager(c *Comfy, files []string, trigger string) error {
 		if civ == nil {
 			civ = map[string]any{}
 		}
-		civ["trainedWords"] = []string{trigger}
+		civ["trainedWords"] = words
 		civ["baseModel"] = "Anima"
 		m["civitai"] = civ
 		nb, _ := json.MarshalIndent(m, "", "  ")

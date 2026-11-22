@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/icon.png" width="96" alt="LoRA Studio icon"></p>
+
 # LoRA Studio
 
 **English** | [日本語](README.ja.md)
@@ -37,13 +39,21 @@ for the next character.
   (ONNX, CPU by default) plus anime-face detection for simple eye measurements. Suspicious images go to a
   *needs check* queue instead of being dropped silently; auto-excluded images can be restored one by one.
 - **Visual review screen**: one image at a time at original size, keyboard driven, with undo.
-- **Caption builder** with switchable groups (hair / eyes / body / face / skin / free tags). Eye tags are
+- **Caption builder** with switchable groups (hair colour / hairstyle / eyes / body / face / skin / free tags).
+  Default policy: **features you want fixed (hair colour, eyes) are *not* written in captions** so the trigger
+  word absorbs them; **features you want to change (hairstyle, outfit, expression) are written**. Eye tags are
   dropped automatically for closed-eye images; background colour is named from the actual image.
-- **Trigger-word management**: validation, warnings for common words / Danbooru tags / duplicates, and
+- **Hairstyle variations**: a list of hairstyles is mixed into the generated images (hair colour and eyes stay
+  fixed, only the hairstyle changes) and written into those images' captions, so the hairstyle is not absorbed
+  by the trigger.
+- **Trigger-word management**: validation, warnings for common words / generic fragments (such as `char`, `girl`) / Danbooru tags / duplicates, and
   automatic caption rewriting when you rename it.
 - **Training launcher** that runs ai-toolkit as a detached process, reads its log for progress, ETA and a
   loss graph, and survives closing the app.
-- **Deploy**: copy finished LoRAs into ComfyUI and register them in LoraManager.
+- **Deploy**: copy finished LoRAs into ComfyUI and register them in LoraManager. The registered word is one chip:
+  the trigger only, or *trigger + hair colour + eyes* (never the hairstyle, so changing the hairstyle does not clash).
+- **Verification**: generates strongly coloured outfit prompts with "trigger only" and "trigger + hair colour + eyes"
+  using the same seeds, judges them with the tagger, and recommends which words to register.
 - **Environment check** on startup with one-click setup for the tagging environment.
 - Light / dark / follow-system theme, **Japanese / English UI**, adjustable text size, remembered window
   position and size, settings in a plain **INI** file.
@@ -179,9 +189,27 @@ Extra command-line arguments are folders of sample images for the face / eye mea
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `lorastudio_cli.exe -selftest` and `go vet ./...`
+Issues and pull requests are welcome. Please run `lorastudio_cli.exe -selftest`, `go test -run Robust .` and `go vet ./...`
 before submitting, and keep personal paths, e-mail addresses and tokens out of commits.
 
 ## License
 
 [MIT](LICENSE)
+
+## Security notes
+
+LoRA Studio treats everything it reads as untrusted data:
+
+- **Master images** carry an embedded ComfyUI workflow that the tool re-submits to ComfyUI. Only a fixed allow-list of
+  standard node types is accepted; anything else (custom nodes that could run code), out-of-range numbers (huge image
+  sizes, step counts), oversized or malformed graphs are refused. Add node types you trust yourself under
+  `[security] allow_node_classes` in `settings.ini`.
+- **Project files** (`project.json`, `state.json`) are validated on open: paths pointing outside the project are dropped,
+  the ai-toolkit / ComfyUI locations and the ComfyUI URL come from your own `settings.ini` (not from the project), the
+  trigger word and project name are checked, list sizes are capped, and values written into the training YAML are escaped.
+- **Servers and downloads**: response sizes are capped, downloads go to a temporary file first, and the model download
+  and `pip` run in a dedicated environment (`--only-binary`).
+- **Training**: the dataset is verified before starting (broken images, empty captions), free disk / GPU memory are
+  checked, a previous run with the same name is moved aside, and a stalled log is reported.
+
+Run `go test -run "Robust|Security" .` to exercise these checks.

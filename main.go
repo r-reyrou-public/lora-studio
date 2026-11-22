@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gioui.org/app"
@@ -34,6 +35,13 @@ func main() {
 		fmt.Println("導入完了")
 		os.Exit(0)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "-new-project" {
+		// 使い方: -new-project <置き場所> <名前> <トリガー> [マスター画像.png] [特徴.json]
+		os.Exit(newProjectCLI(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-verify" {
+		os.Exit(verifyCLI(os.Args[2:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "-selftest" {
 		os.Exit(selfTest(os.Args[2:]))
 	}
@@ -41,16 +49,36 @@ func main() {
 		set := LoadSettings()
 		SetLang(set.Lang)
 		pathDefaults = PathDefaults{ComfyURL: set.ComfyURL, ComfyDir: set.ComfyDir, AiToolkit: set.AiToolkit}
+		SetExtraAllowedClasses(strings.Split(set.AllowNodes, ","))
 		w := new(app.Window)
-		w.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")+" v"+appVersion), app.Size(unit.Dp(1280), unit.Dp(860)))
+		if set.RememberWin && set.Win.Valid && !set.Win.Max {
+			earlyPlace(set.Win) // 表示される前に、保存した位置へ動かす（ちらつき防止）
+		}
+		sw, sh := unit.Dp(1280), unit.Dp(860)
+		if set.RememberWin && set.Win.Valid && set.Win.W > 200 && set.Win.H > 150 {
+			cw, ch := clientSizeDp(set.Win) // 保存した大きさで、最初から作る
+			sw, sh = unit.Dp(cw), unit.Dp(ch)
+		}
+		w.Option(app.Title(T("LoRA Studio - キャラLoRA作成ツール")+" v"+appVersion), app.Size(sw, sh))
+		if set.RememberWin && set.Win.Valid && set.Win.Max {
+			w.Option(app.Maximized.Option())
+		}
 		a := &App{win: w, th: newTheme(), root: set.Root, tagger: NewTaggerEnv(), set: set,
-			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}}
+			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}, mTask: &Task{}, vTask: &Task{}}
 		a.list.Axis = layout.Vertical
 		a.applyAppearance()
+		if v := os.Getenv("LORASTUDIO_PROJECT"); v != "" { // 試験用: 設定に関係なく、指定のプロジェクトを開く
+			if ws, err := OpenWorkspace(v); err == nil {
+				a.ws = ws
+			}
+		}
 		if v := os.Getenv("LORASTUDIO_PAGE"); v != "" {
 			a.page = atoiDef(v, 0)
 		}
-		if set.OpenLast && set.LastProject != "" {
+		if v := os.Getenv("LORASTUDIO_SCROLL"); v != "" { // 試験用: 画面を、指定の項目まで送る
+			a.list.Position.First = atoiDef(v, 0)
+		}
+		if set.OpenLast && set.LastProject != "" && os.Getenv("LORASTUDIO_PROJECT") == "" {
 			if ws, err := OpenWorkspace(filepath.Join(set.Root, set.LastProject)); err == nil {
 				a.ws = ws
 				a.page = 2
@@ -138,6 +166,10 @@ func (a *App) run() error {
 		case app.Win32ViewEvent:
 			if e.HWND != 0 {
 				a.hwnd = e.HWND
+				{
+					x, y, w, h := windowRect(a.hwnd)
+					dbg("viewevent visible=%v rect=%d,%d %dx%d", isVisible(a.hwnd), x, y, w, h)
+				}
 				dbg("viewevent %v valid=%v onscreen=%v", e.HWND, a.set.Win.Valid, onScreen(a.set.Win))
 				a.hwndAt = time.Now()
 			}
@@ -149,7 +181,7 @@ func (a *App) run() error {
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
-			a.layoutRoot(gtx)
+			a.safeLayout(gtx)
 			e.Frame(gtx.Ops)
 		}
 	}
@@ -213,8 +245,9 @@ func (a *App) sidebar(gtx C) D {
 	for i, n := range pageNames {
 		i, n := i, n
 		for a.navBtns[i].Clicked(gtx) {
-			if a.ws != nil || i <= 1 || i == 9 {
+			if a.page != i {
 				a.page = i
+				a.list.Position = layout.Position{} // ページを変えたら、先頭から表示する
 			}
 		}
 		kids = append(kids, layout.Rigid(func(gtx C) D {
@@ -333,7 +366,7 @@ func (a *App) stageStatus() (done [8]bool, cur int) {
 	done[2] = w.P.BaseLora != ""
 	done[3] = has2
 	done[4] = analyzed
-	done[5] = acc >= w.P.Target
+	done[5] = w.P.Target > 0 && acc >= w.P.Target
 	done[6] = w.S.Stage == "done"
 	done[7] = w.S.Stage == "done"
 	for i := range done {
@@ -382,4 +415,17 @@ func dbg(format string, a ...any) {
 		fmt.Fprintf(f, format+"\n", a...)
 		f.Close()
 	}
+}
+
+// safeLayout: 描画の途中で想定外の異常が起きても、アプリ全体を落とさず、記録して、次の描画に進む
+func (a *App) safeLayout(gtx C) {
+	defer func() {
+		if r := recover(); r != nil {
+			logCrash(r)
+			a.mu.Lock()
+			a.status = Tf("エラー: 画面の描画で異常が起きました（記録: %s）", crashLogPath())
+			a.mu.Unlock()
+		}
+	}()
+	a.layoutRoot(gtx)
 }

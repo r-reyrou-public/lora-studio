@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,7 +87,7 @@ func (t *TaggerEnv) Install(log func(string)) error {
 	}
 	if !t.HasOrt() {
 		log("onnxruntime などを導入しています（数分かかります）")
-		if err := runLogged(log, t.Python(), "-m", "pip", "install", "--disable-pip-version-check", "onnxruntime", "pillow", "numpy", "opencv-python-headless>=4.9,<5"); err != nil {
+		if err := runLogged(log, t.Python(), "-m", "pip", "install", "--disable-pip-version-check", "--only-binary=:all:", "onnxruntime", "pillow", "numpy", "opencv-python-headless>=4.9,<5"); err != nil {
 			return err
 		}
 	}
@@ -105,7 +104,7 @@ func (t *TaggerEnv) Install(log func(string)) error {
 }
 
 func download(u, dest string, log func(string)) error {
-	r, err := http.Get(u)
+	r, err := bigDownloadClient.Get(u)
 	if err != nil {
 		return err
 	}
@@ -195,7 +194,10 @@ func (t *TaggerEnv) Tag(paths []string, gpu bool, progress func(done, total int)
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(rb, &res); err != nil {
+	if len(rb) > 512<<20 {
+		return nil, Te("タガーの出力が大きすぎます")
+	}
+	if err := json.Unmarshal([]byte(fixPythonJSON(string(rb))), &res); err != nil {
 		return nil, err
 	}
 	return res, nil

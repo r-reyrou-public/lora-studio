@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -36,14 +37,16 @@ type Outfit struct {
 }
 
 type GenSettings struct {
-	Checkpoint  string    `json:"checkpoint"`
-	Steps       int       `json:"steps"`
-	CFG         float64   `json:"cfg"`
-	Loras       []LoraSel `json:"loras"`
-	SeedBase    int       `json:"seed_base"`
-	Backgrounds []string  `json:"backgrounds"`
-	Poses       []string  `json:"poses"`
-	Expressions []string  `json:"expressions"`
+	Checkpoint   string    `json:"checkpoint"`
+	Steps        int       `json:"steps"`
+	CFG          float64   `json:"cfg"`
+	Loras        []LoraSel `json:"loras"`
+	SeedBase     int       `json:"seed_base"`
+	HairStyles   []string  `json:"hair_styles"`    // 髪型のバリエーション（衣装入りの生成で、ランダムに使う）
+	BaseStylePct int       `json:"base_style_pct"` // 元の髪型（バリエーションなし）の割合（%）
+	Backgrounds  []string  `json:"backgrounds"`
+	Poses        []string  `json:"poses"`
+	Expressions  []string  `json:"expressions"`
 }
 
 type TrainSettings struct {
@@ -59,19 +62,23 @@ type TrainSettings struct {
 }
 
 type Features struct {
-	Hair string `json:"hair"`
-	Eyes string `json:"eyes"`
-	Body string `json:"body"`
-	Face string `json:"face"`
-	Skin string `json:"skin"`
-	Free string `json:"free"`
+	HairColor string `json:"hair_color"`     // 髪の色（固定したい特徴。キャプションには書かず、トリガーに吸収させる）
+	HairStyle string `json:"hair_style"`     // 髪型（変えたい特徴。キャプションに書く）
+	Hair      string `json:"hair,omitempty"` // 旧形式（読み込み時に、髪色と髪型へ分ける）
+	Eyes      string `json:"eyes"`
+	Body      string `json:"body"`
+	Face      string `json:"face"`
+	Skin      string `json:"skin"`
+	Free      string `json:"free"`
 	// 特徴ごとに、キャプションへ入れるか
-	UseHair bool `json:"use_hair"`
-	UseEyes bool `json:"use_eyes"`
-	UseBody bool `json:"use_body"`
-	UseFace bool `json:"use_face"`
-	UseSkin bool `json:"use_skin"`
-	UseFree bool `json:"use_free"`
+	UseHairColor bool `json:"use_hair_color"`
+	UseHairStyle bool `json:"use_hair_style"`
+	UseHair      bool `json:"use_hair,omitempty"` // 旧形式
+	UseEyes      bool `json:"use_eyes"`
+	UseBody      bool `json:"use_body"`
+	UseFace      bool `json:"use_face"`
+	UseSkin      bool `json:"use_skin"`
+	UseFree      bool `json:"use_free"`
 }
 
 type Project struct {
@@ -98,6 +105,10 @@ type Project struct {
 	TaggerThreshold float64       `json:"tagger_threshold"`
 	TaggerGPU       bool          `json:"tagger_gpu"`
 	Thresholds      Thresholds    `json:"thresholds"`
+	MasterGen       MasterGen     `json:"master_gen"`
+	TriggerRegister string        `json:"trigger_register"`  // LoraManager に登録する語: trigger（トリガーのみ）/ with_fixed（トリガー＋髪色・瞳を、1 つの項目で）
+	CharPrompt      string        `json:"char_prompt"`       // キャラクターのプロンプト（まとめて入力）
+	CharPromptSplit string        `json:"char_prompt_split"` // 最後にグループへ振り分けた時点の内容
 }
 
 // 実績のあるしきい値（設計書 5.1）
@@ -123,15 +134,19 @@ func DefaultNodes() NodeMap {
 func NewProject(name, trigger string) *Project {
 	p := &Project{
 		Name: name, Trigger: trigger,
-		Style:    "anime illustration, polished digital painting, highly detailed, crisp thin lineart, soft cel shading, glossy skin",
-		Features: Features{UseHair: true, UseEyes: true},
-		Rules:    DefaultRules(), Nodes: DefaultNodes(), Thresholds: DefaultThresholds(),
+		Style: "anime illustration, polished digital painting, highly detailed, crisp thin lineart, soft cel shading, glossy skin",
+		// 既定: 固定したい特徴（髪色・瞳）は、キャプションに書かず、トリガーに吸収させる。変えたい特徴（髪型）は、書く
+		Features:        Features{UseHairStyle: true},
+		TriggerRegister: "with_fixed",
+		Rules:           DefaultRules(), Nodes: DefaultNodes(), Thresholds: DefaultThresholds(),
 		Target: 50, MaxOutfitPct: 30,
 		ComfyURL: pathDefaults.ComfyURL, ComfyDir: pathDefaults.ComfyDir,
 		AiToolkit: pathDefaults.AiToolkit, TaggerThreshold: 0.35,
 		Gen: GenSettings{Steps: 30, CFG: 4.8, SeedBase: 9100,
-			Backgrounds: []string{"simple white background", "simple pale pink background", "simple light blue background", "simple beige background", "simple cream background", "simple grey background", "simple light purple background"},
-			Poses:       []string{"standing, smiling", "standing, hand on hip, smiling", "sitting, smiling", "upper body, smiling, looking at viewer", "standing, hands together, smiling", "leaning forward, smiling"},
+			HairStyles:   []string{"ponytail", "twintails", "short hair, bob cut", "side braid", "hair bun", "half updo"},
+			BaseStylePct: 40,
+			Backgrounds:  []string{"simple white background", "simple pale pink background", "simple light blue background", "simple beige background", "simple cream background", "simple grey background", "simple light purple background"},
+			Poses:        []string{"standing, smiling", "standing, hand on hip, smiling", "sitting, smiling", "upper body, smiling, looking at viewer", "standing, hands together, smiling", "leaning forward, smiling"},
 		},
 		Train: TrainSettings{Stage1Steps: 1000, Stage2Steps: 2500, SaveEvery: 1000, LR: 2e-4, Rank: 16, Alpha: 8, Resolution: []int{896, 1024}, Repeats: 10, BaseModel: "circlestone-labs/Anima-Base-v1.0-Diffusers"},
 	}
@@ -149,16 +164,17 @@ const (
 )
 
 type ImgState struct {
-	File    string             `json:"file"`
-	Outfit  string             `json:"outfit"`
-	Status  string             `json:"status"`
-	Rule    string             `json:"rule,omitempty"` // 自動除外・要確認の理由（除外一覧のみで使う）
-	Tags    map[string]float64 `json:"tags,omitempty"`
-	Caption string             `json:"caption,omitempty"`
-	Stage   int                `json:"stage"` // 1=土台 2=本学習
-	Rel     string             `json:"rel"`   // プロジェクトからの相対パス（フォルダ間を移動する）
-	Measure string             `json:"measure,omitempty"`
-	Seed    int                `json:"seed"`
+	File      string             `json:"file"`
+	Outfit    string             `json:"outfit"`
+	Status    string             `json:"status"`
+	Rule      string             `json:"rule,omitempty"` // 自動除外・要確認の理由（除外一覧のみで使う）
+	Tags      map[string]float64 `json:"tags,omitempty"`
+	Caption   string             `json:"caption,omitempty"`
+	Stage     int                `json:"stage"` // 1=土台 2=本学習
+	Rel       string             `json:"rel"`   // プロジェクトからの相対パス（フォルダ間を移動する）
+	Measure   string             `json:"measure,omitempty"`
+	Seed      int                `json:"seed"`
+	HairStyle string             `json:"hair_style,omitempty"` // 生成のときに使った髪型のバリエーション（キャプションに使う）
 }
 
 type State struct {
@@ -175,10 +191,13 @@ type State struct {
 }
 
 type Workspace struct {
-	mu  sync.Mutex
-	Dir string
-	P   *Project
-	S   *State
+	lastBak  time.Time
+	LoadWarn string // 開くときに起きた、注意すべきこと（壊れたファイルの退避など）
+	cache    map[string]cacheItem
+	mu       sync.Mutex
+	Dir      string
+	P        *Project
+	S        *State
 }
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -221,6 +240,13 @@ func writeJSON(path string, v any) error {
 func (w *Workspace) Save() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// 5 分に 1 回、直前の state.json を state.json.bak に控える（壊れたときの復元用）
+	if time.Since(w.lastBak) > 5*time.Minute {
+		if fileOK(w.path("state.json")) {
+			_ = copyFile(w.path("state.json"), w.path("state.json.bak"))
+		}
+		w.lastBak = time.Now()
+	}
 	if err := writeJSON(w.path("project.json"), w.P); err != nil {
 		return err
 	}
@@ -228,8 +254,9 @@ func (w *Workspace) Save() error {
 }
 
 func CreateWorkspace(root, name, trigger string) (*Workspace, error) {
-	if strings.TrimSpace(name) == "" {
-		return nil, Te("プロジェクト名が空です")
+	name = strings.TrimSpace(name)
+	if err := ValidateProjectName(name); err != nil {
+		return nil, err
 	}
 	if err := ValidateTrigger(trigger); err != nil {
 		return nil, err
@@ -247,22 +274,91 @@ func CreateWorkspace(root, name, trigger string) (*Workspace, error) {
 
 func OpenWorkspace(dir string) (*Workspace, error) {
 	w := &Workspace{Dir: dir, P: &Project{}, S: &State{Images: map[string]*ImgState{}}}
-	b, err := os.ReadFile(w.path("project.json"))
-	if err != nil {
-		return nil, err
+	if err := readJSONFile(w.path("project.json"), w.P); err != nil {
+		return nil, Te("project.json を読めません: %s", err.Error())
 	}
-	if err := json.Unmarshal(b, w.P); err != nil {
-		return nil, err
-	}
-	if b, err := os.ReadFile(w.path("state.json")); err == nil {
-		_ = json.Unmarshal(b, w.S)
+	if _, err := os.Stat(w.path("state.json")); err == nil {
+		if err := readJSONFile(w.path("state.json"), w.S); err != nil {
+			// 壊れた state.json は、黙って捨てず、退避する（進捗を、あとから取り戻せるように）
+			keep := w.path(fmt.Sprintf("state.json.corrupt-%d", time.Now().Unix()))
+			_ = os.Rename(w.path("state.json"), keep)
+			w.S = &State{Images: map[string]*ImgState{}}
+			if bak := w.path("state.json.bak"); fileOK(bak) {
+				if readJSONFile(bak, w.S) == nil {
+					w.LoadWarn = Tf("state.json が壊れていたため、直前のバックアップ（state.json.bak）から復元しました。壊れたものは %s に退避しました", filepath.Base(keep))
+				}
+			}
+			if w.LoadWarn == "" {
+				w.S = &State{Images: map[string]*ImgState{}}
+				w.LoadWarn = Tf("state.json が壊れていたため、退避して、新しく始めました（退避先: %s）", filepath.Base(keep))
+			}
+		}
 	}
 	if w.S.Images == nil {
 		w.S.Images = map[string]*ImgState{}
 	}
+	// 生成の途中でアプリが終わると、結果のない「待ち」だけが残る。掃除する
+	for k, im := range w.S.Images {
+		if im == nil || (im.Status == "queued" && im.Rel == "") {
+			delete(w.S.Images, k)
+		}
+	}
+	if len(w.S.Images) > maxStateImages {
+		return nil, Te("state.json の画像の数が多すぎます（%d）。壊れているか、書き換えられた可能性があります", len(w.S.Images))
+	}
+	if n := w.sanitizeState(); n > 0 {
+		w.LoadWarn = Tf("state.json の中に、不正な項目が %d 件あったため、取り除きました（プロジェクトの外を指す場所など）", n)
+	}
+	hw, err := w.harden()
+	if err != nil {
+		return nil, err
+	}
+	if len(hw) > 0 {
+		if w.LoadWarn != "" {
+			w.LoadWarn += " / "
+		}
+		w.LoadWarn += strings.Join(hw, " / ")
+	}
+	w.P.Features.migrate()
+	if w.P.TriggerRegister == "" {
+		w.P.TriggerRegister = "with_fixed"
+	}
 	if w.P.Thresholds == (Thresholds{}) {
 		w.P.Thresholds = DefaultThresholds()
 	}
+	// 古い・手書きの project.json で、空の項目が 0 のままにならないよう、既定値で埋める
+	def := NewProject(w.P.Name, w.P.Trigger)
+	if w.P.Gen.Steps <= 0 {
+		w.P.Gen.Steps = def.Gen.Steps
+	}
+	if w.P.Gen.CFG <= 0 {
+		w.P.Gen.CFG = def.Gen.CFG
+	}
+	if len(w.P.Gen.HairStyles) == 0 && w.P.Gen.BaseStylePct == 0 {
+		w.P.Gen.HairStyles, w.P.Gen.BaseStylePct = def.Gen.HairStyles, def.Gen.BaseStylePct
+	}
+	if w.P.Target <= 0 {
+		w.P.Target = def.Target
+	}
+	if w.P.MaxOutfitPct <= 0 {
+		w.P.MaxOutfitPct = def.MaxOutfitPct
+	}
+	if w.P.TaggerThreshold <= 0 {
+		w.P.TaggerThreshold = def.TaggerThreshold
+	}
+	if w.P.Style == "" {
+		w.P.Style = def.Style
+	}
+	if len(w.P.Rules) == 0 {
+		w.P.Rules = DefaultRules()
+	}
+	if w.P.Nodes == (NodeMap{}) {
+		w.P.Nodes = DefaultNodes()
+	}
+	if w.P.Train.Stage1Steps <= 0 {
+		w.P.Train = def.Train
+	}
+	w.P.Sanitize()
 	return w, w.Ensure()
 }
 
@@ -312,4 +408,58 @@ func (w *Workspace) Counts() (acc, rej, auto, rev, pend int) {
 		}
 	}
 	return
+}
+
+var (
+	hairColorWord = regexp.MustCompile(`(?i)\b(black|brown|blonde|blond|blue|pink|red|green|purple|white|grey|gray|silver|orange|aqua|multicolored|two-tone|streaked|gradient|colored)\b`)
+	hairStyleWord = regexp.MustCompile(`(?i)\b(long|short|medium|very|absurdly|straight|wavy|curly|ponytail|twintails?|braid|bun|ahoge|bangs|sidelocks|bob|hime|drill|updo)\b`)
+)
+
+// 髪のタグが「色」か（色の語を含み、長さ・髪型の語を含まない）
+func isHairColorTag(t string) bool {
+	t = strings.ToLower(strings.TrimSpace(t))
+	return strings.HasSuffix(t, "hair") && hairColorWord.MatchString(t) && !hairStyleWord.MatchString(t)
+}
+
+// SplitHair: 髪のタグの並びを、色と髪型に分ける
+func SplitHair(text string) (color, style string) {
+	var c, s []string
+	for _, t := range strings.Split(strings.ReplaceAll(text, "\n", ","), ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if isHairColorTag(plainTags(t)) {
+			c = append(c, t)
+		} else {
+			s = append(s, t)
+		}
+	}
+	return strings.Join(c, ", "), strings.Join(s, ", ")
+}
+
+// migrate: 旧形式（髪が 1 つ）の設定を、髪色と髪型に分ける
+func (f *Features) migrate() {
+	if f.HairColor == "" && f.HairStyle == "" && f.Hair != "" {
+		f.HairColor, f.HairStyle = SplitHair(f.Hair)
+		f.UseHairColor, f.UseHairStyle = f.UseHair, f.UseHair
+	}
+	f.Hair, f.UseHair = "", false
+}
+
+// LMTriggerWords: LoraManager に登録する語。
+//
+//	trigger    … トリガーワードだけ
+//	with_fixed … トリガー ＋ 髪色・瞳を、**1 つの項目**にする（チップが 1 つ。髪型の語は入れないので、髪型を変えても衝突しない）
+func (p *Project) LMTriggerWords() []string {
+	if p.TriggerRegister != "with_fixed" {
+		return []string{p.Trigger}
+	}
+	parts := []string{p.Trigger}
+	for _, s := range []string{p.Features.HairColor, p.Features.Eyes} {
+		if t := plainTags(s); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return []string{strings.Join(dedupe(parts), ", ")}
 }

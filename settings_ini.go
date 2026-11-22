@@ -28,7 +28,7 @@ func parseINI(text string) iniData {
 			if d[sec] == nil {
 				d[sec] = map[string]string{}
 			}
-			d[sec][strings.ToLower(strings.TrimSpace(line[:i]))] = strings.TrimSpace(line[i+1:])
+			d[sec][strings.ToLower(strings.TrimSpace(line[:i]))] = cleanValue(strings.TrimSpace(line[i+1:]))
 		}
 	}
 	return d
@@ -72,6 +72,8 @@ func (s Settings) toINI() string {
 	sb.WriteString("[general]\r\n")
 	fmt.Fprintf(&sb, "lang=%s\r\ntheme=%s\r\ntext_size=%g\r\nroot=%s\r\nlast_project=%s\r\nopen_last=%s\r\nremember_window=%s\r\n\r\n",
 		s.Lang, s.Theme, s.TextSize, s.Root, s.LastProject, b2s(s.OpenLast), b2s(s.RememberWin))
+	sb.WriteString("[security]\r\n")
+	fmt.Fprintf(&sb, "; 他人から受け取ったマスター画像のワークフローに含まれてよい、追加のノードの種類（カンマ区切り）。信頼できるものだけ\r\nallow_node_classes=%s\r\n\r\n", s.AllowNodes)
 	sb.WriteString("[paths]\r\n")
 	fmt.Fprintf(&sb, "comfy_url=%s\r\ncomfy_dir=%s\r\nai_toolkit=%s\r\n\r\n", s.ComfyURL, s.ComfyDir, s.AiToolkit)
 	sb.WriteString("[window]\r\n")
@@ -93,6 +95,7 @@ func LoadSettings() Settings {
 		s.LastProject = d.str("general", "last_project", "")
 		s.OpenLast = d.boolean("general", "open_last", s.OpenLast)
 		s.RememberWin = d.boolean("general", "remember_window", s.RememberWin)
+		s.AllowNodes = d.str("security", "allow_node_classes", "")
 		s.ComfyURL = d.str("paths", "comfy_url", s.ComfyURL)
 		s.ComfyDir = d.str("paths", "comfy_dir", "")
 		s.AiToolkit = d.str("paths", "ai_toolkit", "")
@@ -127,4 +130,14 @@ func (s Settings) Save() error {
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+// 値に混ざった制御文字（BEL など、手で書いたときの誤りで入りうる）を除く
+func cleanValue(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }

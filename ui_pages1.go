@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"gioui.org/layout"
@@ -114,7 +115,11 @@ func (a *App) cardW(title string, ws ...layout.Widget) layout.Widget {
 }
 
 func (a *App) needWS() []layout.Widget {
-	return []layout.Widget{a.cardW("", a.colored("先に「ホーム」でプロジェクトを作成するか、開いてください。", colWarn))}
+	return []layout.Widget{a.cardW("",
+		a.colored("先に「ホーム」でプロジェクトを作成するか、開いてください。", colWarn),
+		vgap(6),
+		a.btnW("needws.home", "ホームへ", func() { a.page = 0 }),
+	)}
 }
 
 // ---------- ホーム ----------
@@ -141,17 +146,9 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 	var items []layout.Widget
 	rootStr := a.root
 	items = append(items, a.cardW("プロジェクトの置き場所",
-		a.field("フォルダ", "home.root", &rootStr, "", 1),
+		a.pathField("フォルダ", "home.root", &rootStr, "", "プロジェクトの置き場所"),
 		vgap(4),
-		a.row(a.btnW("home.pick", "フォルダを選ぶ", func() {
-			go func() {
-				if p := pickFolder("プロジェクトの置き場所"); p != "" {
-					a.root = p
-					a.resetEditors()
-					a.invalidate()
-				}
-			}()
-		}), a.btnW("home.rescan", "再読み込み", func() { h.scanned = "" })),
+		a.btnW("home.rescan", "再読み込み", func() { h.scanned = "" }),
 	))
 	if rootStr != a.root {
 		a.root = rootStr
@@ -175,12 +172,15 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 			a.review = reviewState{}
 			a.page = 2
 			a.setStatus("プロジェクトを開きました: %s", name)
+			if w.LoadWarn != "" {
+				a.setStatus("%s", w.LoadWarn)
+			}
 		})))
 		prj = append(prj, vgap(2))
 	}
 	items = append(items, a.cardW("プロジェクト（キャラごと）", prj...))
 	// 新規
-	vocab := LoadVocab(a.tagger.Tags())
+	vocab := LoadVocabCached(a.tagger.Tags())
 	items = append(items, func(gtx C) D { return D{} })
 	items = append(items, a.cardW("新しいキャラクター",
 		a.field("プロジェクト名", "home.newname", &h.name, "例: char03", 1),
@@ -233,15 +233,21 @@ func autoTrigger(name string) string {
 }
 
 func (a *App) otherTriggers() []string {
+	// 全プロジェクトの設定を開くため、5 秒だけ使い回す（描画のたびに、ファイルを読まない）
+	if time.Since(a.trigAt) < 5*time.Second && a.trigRoot == a.root {
+		return a.trigCache
+	}
 	var out []string
 	for _, n := range ListProjects(a.root) {
 		if a.ws != nil && n == a.ws.P.Name {
 			continue
 		}
-		if w, err := OpenWorkspace(filepath.Join(a.root, n)); err == nil {
-			out = append(out, w.P.Trigger)
+		var p Project
+		if readJSONFile(filepath.Join(a.root, n, "project.json"), &p) == nil {
+			out = append(out, p.Trigger)
 		}
 	}
+	a.trigCache, a.trigAt, a.trigRoot = out, time.Now(), a.root
 	return out
 }
 
@@ -256,6 +262,7 @@ func (a *App) startEnvCheck() {
 	a.checking = true
 	a.mu.Unlock()
 	go func() {
+		defer handlePanic()
 		p := a.envP
 		if a.ws != nil {
 			p = a.ws.P
@@ -284,8 +291,8 @@ func (a *App) pageEnv(gtx C) []layout.Widget {
 	var items []layout.Widget
 	items = append(items, a.cardW("場所の設定",
 		a.field("ComfyUI の URL", "env.url", &p.ComfyURL, "", 1),
-		a.field("ComfyUI のフォルダ", "env.cdir", &p.ComfyDir, "", 1),
-		a.field("ai-toolkit のフォルダ", "env.ai", &p.AiToolkit, "", 1),
+		a.pathField("ComfyUI のフォルダ", "env.cdir", &p.ComfyDir, "", "ComfyUI のフォルダを選ぶ"),
+		a.pathField("ai-toolkit のフォルダ", "env.ai", &p.AiToolkit, "", "ai-toolkit のフォルダを選ぶ"),
 		a.check("タグ付けに GPU を使う（既定は CPU。生成との競合を避けます）", "env.gpu", &p.TaggerGPU),
 		vgap(4),
 		a.btnW("env.recheck", "再確認", func() { a.startEnvCheck() }),
@@ -363,6 +370,7 @@ func (a *App) installTagger() {
 	}
 	t.Start("タグ付け環境の導入", 0)
 	go func() {
+		defer handlePanic()
 		err := a.tagger.Install(func(s string) { t.Set(0, 0, s); a.invalidate() })
 		if err == nil {
 			t.Set(1, 1, "導入が完了しました")
@@ -403,13 +411,29 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 	if p.Master != "" {
 		mp = filepath.Join(w.Dir, "master", p.Master)
 	}
+	items = append(items, a.cardW("キャラクターのプロンプト",
+		a.label("このキャラクターの特徴を、プロンプトで入力します（例: black hair, very long hair, blunt bangs, sapphire blue eyes, small breasts, fair skin）。"),
+		a.label("髪・瞳・体型・顔・肌の語は、下の「キャラクターのタグ」の各グループに、自動で振り分けます。マスター画像の生成にも、使います。"),
+		vgap(4),
+		a.field("プロンプト", "m.charprompt", &p.CharPrompt, "black hair, very long hair, sapphire blue eyes, ...", 5),
+		vgap(4),
+		a.btnW("m.split", "グループに振り分ける", func() {
+			if p.SplitCharPrompt() {
+				a.resetEditors()
+				_ = w.Save()
+				a.setStatus("キャラクターのプロンプトを、グループに振り分けました")
+			}
+		}),
+	))
 	items = append(items, a.cardW("マスター画像",
 		a.label("ComfyUI で作った画像（プロンプトが埋め込まれたもの）を選びます。埋め込みがない画像は、ComfyUI で再現生成した画像を選んでください。"),
+		a.label("マスター画像がまだない場合は、下の「マスター画像を生成する」で作れます。"),
 		vgap(4),
 		a.label(Tf("現在: %s", firstNonEmpty(mp, T("（未設定）")))),
 		vgap(4),
 		a.row(a.btnW("m.pick", "画像を選ぶ", func() {
 			go func() {
+				defer handlePanic()
 				f := pickFile("マスター画像", "PNG (*.png)|*.png")
 				if f == "" {
 					return
@@ -420,6 +444,8 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 					return
 				}
 				p.EyeHue = guessEyeHue(p.Features.Eyes)
+				p.CharPrompt = p.Features.PromptTags() // マスターから取り出した特徴を、入力欄にも入れる
+				p.CharPromptSplit = p.CharPrompt
 				if len(p.Gen.Loras) == 0 && len(mi.Loras) > 0 {
 					p.Gen.Loras = mi.Loras
 				}
@@ -443,7 +469,7 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 	}
 	// トリガーワード
 	trig := p.Trigger
-	vocab := LoadVocab(a.tagger.Tags())
+	vocab := LoadVocabCached(a.tagger.Tags())
 	items = append(items, a.cardW("トリガーワード",
 		a.field("トリガー", "m.trig", &trig, "英数字とアンダースコア", 1),
 		func(gtx C) D {
@@ -469,11 +495,14 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 	))
 	f := &p.Features
 	items = append(items, a.cardW("キャラクターのタグ（キャプションに入れるグループを選びます）",
-		a.label("髪・瞳を「入れない」にすると、トリガーワードだけで特徴を呼ぶ方式になります。"),
+		a.label("固定したい特徴（髪色・瞳）は、「入れない」にします。キャプションに書かないものは、トリガーワードに吸収されます。"),
+		a.label("変えたい特徴（髪型・服・表情）は、「入れる」にします。書いたものは、プロンプトで変えやすくなります（髪型を変えても、トリガーと衝突しません）。"),
 		vgap(4),
-		a.check("髪を入れる", "f.uhair", &f.UseHair),
-		a.field("髪", "f.hair", &f.Hair, "black hair, very long hair, ...", 1),
-		a.check("瞳を入れる（目を閉じた画像では自動で外す）", "f.ueyes", &f.UseEyes),
+		a.check("髪色を入れる（固定したい色。通常は外す）", "f.uhaircolor", &f.UseHairColor),
+		a.field("髪色", "f.haircolor", &f.HairColor, "black hair", 1),
+		a.check("髪型を入れる（変えたい特徴。通常は入れる）", "f.uhairstyle", &f.UseHairStyle),
+		a.field("髪型", "f.hairstyle", &f.HairStyle, "very long hair, straight hair, blunt bangs", 1),
+		a.check("瞳を入れる（固定したい色。通常は外す。目を閉じた画像では自動で外す）", "f.ueyes", &f.UseEyes),
 		a.field("瞳", "f.eyes", &f.Eyes, "sapphire blue eyes", 1),
 		a.check("体型を入れる", "f.ubody", &f.UseBody),
 		a.field("体型", "f.body", &f.Body, "small breasts, slender, slim waist", 1),
@@ -495,6 +524,7 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 		a.field("ネガティブ（マスター由来）", "m.neg", &p.Negative, "", 4),
 		a.label("除外ルールで ON のものは、そのネガティブの語が自動で足されます。"),
 	))
+	items = append(items, a.masterGenItems()...)
 	items = append(items, a.cardW("完了画面で出す、コピー用プロンプト",
 		func(gtx C) D { return trBody2(a.th, p.CopyPrompt()).Layout(gtx) },
 	))

@@ -60,6 +60,9 @@ type hsvImg struct {
 }
 
 func loadHSV(path string, maxW int) (*hsvImg, error) {
+	if err := checkImageSize(path); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
