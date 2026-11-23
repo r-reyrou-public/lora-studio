@@ -439,23 +439,11 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 				if f == "" {
 					return
 				}
-				mi, err := w.SetMaster(f)
-				if err != nil {
-					a.setStatus("エラー: %s", err)
-					return
-				}
-				p.EyeHue = guessEyeHue(p.Features.Eyes)
-				p.CharPrompt = p.Features.PromptTags() // マスターから取り出した特徴を、入力欄にも入れる
-				p.CharPromptSplit = p.CharPrompt
-				if len(p.Gen.Loras) == 0 && len(mi.Loras) > 0 {
-					p.Gen.Loras = mi.Loras
-				}
-				a.resetEditors()
-				_ = w.Save()
-				a.setStatus("マスターを読み込みました（特徴・画風・ネガティブ・LoRA・生成条件を取り出しました）")
+				a.loadMaster(f)
 			}()
 		})),
 	))
+	items = append(items, a.unknownNodesCard())
 	if p.Master != "" {
 		items = append(items, func(gtx C) D {
 			e := a.loadImage(mp)

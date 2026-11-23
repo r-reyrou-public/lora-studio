@@ -599,3 +599,19 @@ func init() {
 		enDict[k] = v
 	}
 }
+
+func init() {
+	for k, v := range map[string]string{
+		"このワークフローは、標準の構成と違います（ノード %s: %s が見つかりません）。ComfyUI で作った、標準のワークフローの画像（または、このツールの「マスター画像を生成する」で作った画像）を使ってください": "This workflow differs from the standard layout (node %s: %s not found). Use an image made with the standard workflow (or one made with this tool's \"Generate master image\").",
+		"許可していないノードが含まれているため、取り込めません。下の欄で、内容を確かめてください: %s":                                                           "The image contains nodes that are not allowed, so it was not imported. Please review them in the box below: %s",
+		"許可していないノード": "Nodes not allowed",
+		"このマスター画像のワークフローには、次のノードが含まれています: %s": "This master image's workflow contains the following nodes: %s",
+		"これらは、ComfyUI の標準のノードではない（あなたが導入したカスタムノードの）種類です。他人から受け取った画像のワークフローは、カスタムノードのコードを動かす恐れがあるため、既定では取り込みません。":       "These are not standard ComfyUI nodes (they come from custom nodes you installed). A workflow from someone else's image could run custom-node code, so it is not imported by default.",
+		"自分で作った画像で、これらのノードを信頼できる場合だけ、許可してください。許可した種類は、設定（settings.ini の [security] allow_node_classes）に保存され、あとから消せます。": "Allow them only if the image is your own and you trust these nodes. Allowed types are saved in settings.ini ([security] allow_node_classes) and can be removed later.",
+		"信頼して許可し、取り込む": "Trust, allow and import",
+		"許可しない":        "Do not allow",
+		"マスター画像のワークフローは標準の構成ではないため、設定値（モデル・LoRA・サンプラー・ネガティブ・大きさ）だけを取り込み、標準のワークフローを組み直しました": "The master image's workflow is not the standard layout, so only its settings (model, LoRAs, sampler, negative, size) were imported and a standard workflow was rebuilt.",
+	} {
+		enDict[k] = v
+	}
+}

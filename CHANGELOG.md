@@ -1,5 +1,11 @@
 # Changelog / 更新履歴
 
+## Unreleased
+
+### Bug fixes / バグ修正
+- **Master image from ComfyUI output was rejected** ("contains nodes that are not allowed" / "differs from the standard layout"): extra standard nodes are allowed, renumbered node IDs are detected by graph links, and non-standard workflows (LLM prompt nodes, wildcards, etc.) are now imported by reading only their settings (model, LoRAs, sampler, negative, size) and rebuilding the standard workflow — foreign nodes are never run. A button lets you explicitly trust unknown node classes. ComfyUI の出力画像をマスターに指定すると、エラーで取り込めなかった不具合。
+
+
 ## v0.9
 
 ### New / 新機能

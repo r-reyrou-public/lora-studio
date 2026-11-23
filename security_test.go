@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"image"
@@ -455,5 +456,101 @@ func TestDownloadVerifiesSHA256(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "b.part")); err == nil {
 		t.Errorf("一時ファイルが残った")
+	}
+}
+
+// ノードの番号が、既定と違っていても（つなぎ方が標準なら）取り込める。許可していないノードは、種類つきの誤りになる
+func TestMasterWithRenumberedNodes(t *testing.T) {
+	var g map[string]map[string]any
+	if err := json.Unmarshal([]byte(goodGraphJSON(t, nil)), &g); err != nil {
+		t.Fatal(err)
+	}
+	renum := func(id string) string { return "9" + id }
+	var fix func(v any) any
+	fix = func(v any) any {
+		switch x := v.(type) {
+		case []any:
+			if len(x) == 2 {
+				if id, ok := x[0].(string); ok {
+					if _, isNode := g[id]; isNode {
+						return []any{renum(id), x[1]}
+					}
+				}
+			}
+			out := make([]any, len(x))
+			for i := range x {
+				out[i] = fix(x[i])
+			}
+			return out
+		case map[string]any:
+			for k, e := range x {
+				x[k] = fix(e)
+			}
+			return x
+		}
+		return v
+	}
+	ng := map[string]map[string]any{}
+	for id, nd := range g {
+		ng[renum(id)] = fix(nd).(map[string]any)
+	}
+	b, _ := json.Marshal(ng)
+	w := newTestWS(t)
+	if _, err := w.SetMaster(makePNG(t, string(b))); err != nil {
+		t.Fatalf("番号が違うだけのワークフローを、取り込めない: %v", err)
+	}
+	if w.P.Nodes.Features != renum(NewProject("a", "b").Nodes.Features) || w.P.Nodes.Negative == "" {
+		t.Errorf("役割を見つけられていない: %+v", w.P.Nodes)
+	}
+	// つなぎ方が標準でないもの（サンプラーが無い）は、取り込めず、標準の構成の誤りになる
+	for id, nd := range ng {
+		if nd["class_type"] == "KSampler" {
+			delete(ng, id)
+		}
+	}
+	b, _ = json.Marshal(ng)
+	_, err := newTestWS(t).SetMaster(makePNG(t, string(b)))
+	var se *StructureError
+	if !errors.As(err, &se) {
+		t.Errorf("標準の構成の誤りになるはず: %v", err)
+	}
+	// 許可していないノード
+	_, err = newTestWS(t).SetMaster(makePNG(t, goodGraphJSON(t, func(g map[string]map[string]any) {
+		g["900"] = map[string]any{"class_type": "SomeCustomNode", "inputs": map[string]any{}}
+	})))
+	var un *UnknownNodesError
+	if !errors.As(err, &un) || len(un.Classes) != 1 || un.Classes[0] != "SomeCustomNode" {
+		t.Errorf("許可していないノードの誤りになるはず: %v", err)
+	}
+	// ComfyUI 本体のノードは、許可している
+	if !allowedNodeClasses["CLIPTextEncodeLumina2"] || !allowedNodeClasses["PrimitiveInt"] {
+		t.Errorf("本体のノードを許可していない")
+	}
+}
+
+// 標準の構成ではない（カスタムノードで文章を作る）画像でも、設定値だけ読み取って、標準のワークフローを組み直す
+func TestMasterNonStandardRebuilds(t *testing.T) {
+	cp := ComfyPrompt{
+		"1": node("CheckpointLoaderSimple", map[string]any{"ckpt_name": "Anima/x.safetensors"}),
+		"2": node("Lora Loader (LoraManager)", map[string]any{"loras": map[string]any{"__value__": []any{map[string]any{"name": "A/b", "strength": 0.5, "active": true}}}, "model": []any{"1", 0}}),
+		"3": node("LLMPromptPair", map[string]any{"evil": "x"}),
+		"4": node("KSampler", map[string]any{"steps": 25.0, "cfg": 5.0, "sampler_name": "euler", "scheduler": "simple", "model": []any{"2", 0}, "negative": []any{"5", 0}}),
+		"5": node("CLIPTextEncode", map[string]any{"text": "bad hands"}),
+		"6": node("SaveImage", map[string]any{}),
+		"7": node("EmptySD3LatentImage", map[string]any{"width": 640.0, "height": 960.0}),
+	}
+	r, ok := ReadSettingsOnly(cp)
+	if !ok || r.Checkpoint != "Anima/x.safetensors" || r.Steps != 25 || len(r.Loras) != 1 || r.Negative != "bad hands" || r.W != 640 {
+		t.Fatalf("読み取り結果が違います: %+v ok=%v", r, ok)
+	}
+	w := &Workspace{Dir: t.TempDir(), P: NewProject("x", "trg"), S: &State{Images: map[string]*ImgState{}}}
+	q := w.RebuildStandard(r)
+	if err := ValidateMasterGraph(q, w.P.Nodes); err != nil {
+		t.Fatalf("組み直したワークフローが、点検を通りません: %v", err)
+	}
+	for _, nd := range q {
+		if nd["class_type"] == "LLMPromptPair" {
+			t.Fatal("他人のカスタムノードが、残っています")
+		}
 	}
 }

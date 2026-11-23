@@ -27,7 +27,7 @@ var allowedNodeClasses = map[string]bool{
 	"CheckpointLoaderSimple": true, "UNETLoader": true, "CLIPLoader": true, "VAELoader": true,
 	"Lora Loader (LoraManager)": true, "TriggerWord Toggle (LoraManager)": true,
 	"PrimitiveStringMultiline": true, "StringConcatenate": true, "CLIPTextEncode": true,
-	"ConditioningCombine": true, "ImpactWildcardEncode": true, "PreviewAny": true,
+	"ConditioningCombine": true, "ImpactWildcardEncode": true, "PreviewAny": true, "CLIPTextEncodeLumina2": true, "PrimitiveInt": true, "PrimitiveFloat": true, "PrimitiveString": true, "PrimitiveBoolean": true, // ComfyUI 本体のノード
 	"ResolutionSelector": true, "EmptySD3LatentImage": true, "KSampler": true, "VAEDecode": true, "SaveImage": true,
 }
 
@@ -41,6 +41,20 @@ func SetExtraAllowedClasses(list []string) {
 			extraAllowedClasses[c] = true
 		}
 	}
+}
+
+// UnknownNodesError: 許可していない種類のノードが含まれている（利用者が確かめて、許可できるようにするため、種類を持つ）
+type UnknownNodesError struct{ Classes []string }
+
+func (e *UnknownNodesError) Error() string {
+	return Tf("このマスター画像のワークフローには、許可していないノードが含まれています: %s。他人から受け取った画像のワークフローは、ComfyUI のカスタムノードのコードを動かす恐れがあるため、取り込みません。信頼できる場合は、settings.ini の [security] allow_node_classes に、ノードの種類を書いてください", strings.Join(e.Classes, ", "))
+}
+
+// StructureError: 標準の構成（このツールが書き換えるノードの並び）と違う
+type StructureError struct{ ID, Label string }
+
+func (e *StructureError) Error() string {
+	return Tf("このワークフローは、標準の構成と違います（ノード %s: %s が見つかりません）。ComfyUI で作った、標準のワークフローの画像（または、このツールの「マスター画像を生成する」で作った画像）を使ってください", e.ID, e.Label)
 }
 
 const (
@@ -121,7 +135,7 @@ func ValidateMasterGraph(cp ComfyPrompt, n NodeMap) error {
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return Te("このマスター画像のワークフローには、許可していないノードが含まれています: %s。他人から受け取った画像のワークフローは、ComfyUI のカスタムノードのコードを動かす恐れがあるため、取り込みません。信頼できる場合は、settings.ini の [security] allow_node_classes に、ノードの種類を書いてください", strings.Join(dedupe(unknown), ", "))
+		return &UnknownNodesError{Classes: dedupe(unknown)}
 	}
 	// 標準の構成に必要なノード
 	need := []struct {
@@ -137,7 +151,7 @@ func ValidateMasterGraph(cp ComfyPrompt, n NodeMap) error {
 		nd, ok := cp[r.id]
 		cls, _ := nd["class_type"].(string)
 		if !ok || !contains2(r.classes, cls) {
-			return Te("このワークフローは、標準の構成と違います（ノード %s: %s が見つかりません）。ComfyUI で作った、標準のワークフローの画像を使ってください", r.id, r.label)
+			return &StructureError{ID: r.id, Label: r.label}
 		}
 	}
 	if nd, ok := cp[n.Ckpt]; ok { // モデルの読み込みは、省略されることがある（UNETLoader など）

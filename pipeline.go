@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -76,9 +77,26 @@ func (w *Workspace) SetMaster(src string) (MasterInfo, error) {
 	if err != nil {
 		return MasterInfo{}, err
 	}
-	if err := ValidateMasterGraph(cp, w.P.Nodes); err != nil { // 他人から受け取った画像のワークフローを、そのまま ComfyUI に投入しない
+	nodes := w.P.Nodes
+	if _, ok := DetectNodeMap(cp); !ok && ValidateMasterGraph(cp, nodes) != nil {
+		// 標準の構成ではない。ワークフローは動かさず、設定値だけ読み取って、標準のワークフローを組み直す
+		if r, ok := ReadSettingsOnly(cp); ok {
+			return w.setMasterRebuilt(src, r)
+		}
+	}
+	err = ValidateMasterGraph(cp, nodes) // 他人から受け取った画像のワークフローを、そのまま ComfyUI に投入しない
+	var se *StructureError
+	if errors.As(err, &se) { // ノードの番号が、既定と違うだけなら、つなぎ方から、役割を見つけて使う
+		if dn, ok := DetectNodeMap(cp); ok {
+			if err2 := ValidateMasterGraph(cp, dn); err2 == nil {
+				nodes, err = dn, nil
+			}
+		}
+	}
+	if err != nil {
 		return MasterInfo{}, err
 	}
+	w.P.Nodes = nodes
 	dst := w.path("master", filepath.Base(src))
 	if err := copyFile(src, dst); err != nil {
 		return MasterInfo{}, err
