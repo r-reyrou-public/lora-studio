@@ -141,19 +141,15 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 		return err
 	}
 	type job struct {
-		id, file, lora, mode, outfit string
+		file, lora, mode, outfit string
+		g                        GenJob
 	}
 	var jobs []job
 	modes := []string{"only", "chip"}
-	total := len(loras) * len(modes) * len(outfits)
-	t.Set(0, total, T("ComfyUI に投入中"))
 	for _, lname := range loras { // LoRA ごとにまとめる（切り替えの待ちを減らす）
 		short := strings.ReplaceAll(strings.TrimPrefix(lname, "Anima/"), "/", "_")
 		for _, mode := range modes {
 			for oi, o := range outfits {
-				if t.Cancelled() {
-					return nil
-				}
 				lead := w.P.Trigger
 				if mode == "chip" {
 					lead = w.P.fixedChip()
@@ -163,27 +159,33 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 				g := GenJob{Outfit: o.Name, Seed: w.P.Gen.SeedBase + oi*7 + 1, Loras: stack,
 					RawPositive: lead + ", " + strings.TrimSpace(o.Prompt),
 					Prefix:      fmt.Sprintf("lorastudio/%s/verify/%s_%s_%d", w.P.Name, short, mode, oi+1)}
-				id, err := c.Submit(BuildPrompt(master, &pc, g))
-				if err != nil {
-					return Te("投入に失敗: %w", err)
-				}
-				jobs = append(jobs, job{id, file, lname, mode, o.Name})
+				jobs = append(jobs, job{file, lname, mode, o.Name, g})
 			}
 		}
 	}
+	total := len(jobs)
 	done := 0
-	pending := jobs
-	sw := &stallWatch{}
-	for len(pending) > 0 && !t.Cancelled() {
-		time.Sleep(2 * time.Second)
-		var rest []job
-		for _, j := range pending {
-			ok, imgs, err := c.History(j.id)
+	t.Set(0, total, T("ComfyUI に投入中"))
+	for _, j := range jobs {
+		if t.WaitIfPaused() {
+			return nil
+		}
+		t.Set(done, total, Tf("生成中 %d / %d", done+1, total))
+		id, err := c.Submit(BuildPrompt(master, &pc, j.g))
+		if err != nil {
+			return Te("投入に失敗: %w", err)
+		}
+		sw := &stallWatch{}
+		for !t.Cancelled() {
+			time.Sleep(2 * time.Second)
+			ok, imgs, err := c.History(id)
 			if err != nil {
 				return err
 			}
 			if !ok || len(imgs) == 0 {
-				rest = append(rest, j)
+				if sw.check(c, 1) {
+					return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", total-done)
+				}
 				continue
 			}
 			dst := filepath.Join(w.verifyDir(), j.file)
@@ -192,14 +194,11 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 			}
 			t.AddThumb(dst)
 			done++
+			t.Set(done, total, Tf("生成中 %d / %d", done, total))
+			break
 		}
-		pending = rest
-		if len(rest) > 0 && sw.check(c, len(rest)) {
-			return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", len(rest))
-		}
-		t.Set(done, total, Tf("生成中 %d / %d", done, total))
 	}
-	if t.Cancelled() {
+	if t.WaitIfPaused() {
 		return nil
 	}
 	// 判定（WD タガーのタグ）
@@ -208,9 +207,12 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 	for i, j := range jobs {
 		paths[i] = filepath.Join(w.verifyDir(), j.file)
 	}
-	res, err := tg.Tag(paths, w.P.TaggerGPU, nil)
+	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, nil)
 	if err != nil {
 		return err
+	}
+	if t.Cancelled() || res == nil {
+		return nil
 	}
 	var rows []VerifyRow
 	for i, j := range jobs {

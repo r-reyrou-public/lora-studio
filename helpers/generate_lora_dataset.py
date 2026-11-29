@@ -478,6 +478,16 @@ def main():
         default=None,
         help="データセットの出力先ベースフォルダ（省略時はマスター絵と同じフォルダ内、またはスクリプトのdatasetフォルダ）",
     )
+    parser.add_argument(
+        "--pause-file",
+        default=None,
+        help="このファイルが存在する間、次の画像生成を一時停止して待機する",
+    )
+    parser.add_argument(
+        "--ckpt",
+        default=None,
+        help="使用するチェックポイント名（省略時は既定値）",
+    )
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -558,7 +568,13 @@ def main():
     client_id = uuid.uuid4().hex
 
     # 2. 各プリセットを順番に生成
+    pause_path = Path(args.pause_file) if args.pause_file else None
     for idx, preset in enumerate(presets, start=1):
+        if pause_path and pause_path.exists():
+            print("PAUSED 一時停止中（再開待ち）...", flush=True)
+            while pause_path.exists():
+                time.sleep(0.5)
+            print("RESUMED 作業を再開しました", flush=True)
         preset_id = preset["id"]
         name_ja = preset["name_ja"]
         denoise = preset.get("denoise", 0.28)
@@ -575,7 +591,7 @@ def main():
         print(f"[{idx:02d}/{len(presets):02d}] 生成中: {preset_id} ({name_ja}) [denoise={denoise}] ...", flush=True)
 
         if args.model == "anima":
-            prompt_dict = build_api_prompt_anima(
+            anima_kwargs = dict(
                 uploaded_image_name=uploaded_name,
                 char_features=char_settings["character_features_anima"],
                 variation_prompt=preset["variation_prompt_anima"],
@@ -584,6 +600,9 @@ def main():
                 seed=seed,
                 save_prefix=save_prefix,
             )
+            if args.ckpt:
+                anima_kwargs["ckpt_name"] = args.ckpt
+            prompt_dict = build_api_prompt_anima(**anima_kwargs)
         else:
             prompt_dict = build_api_prompt_moss(
                 uploaded_image_name=uploaded_name,

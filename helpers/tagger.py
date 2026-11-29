@@ -2,6 +2,7 @@
 # 使い方: python tagger.py --model model.onnx --tags selected_tags.csv --list in.json --out out.json [--gpu] [--min 0.05]
 import argparse, csv, json, sys
 import os
+import time
 import numpy as np
 from PIL import Image
 
@@ -62,6 +63,7 @@ def main():
     ap.add_argument("--gpu", action="store_true")
     ap.add_argument("--cascade", default="")
     ap.add_argument("--min", type=float, default=0.05)
+    ap.add_argument("--pause-file", default="")
     a = ap.parse_args()
     import onnxruntime as ort
 
@@ -82,6 +84,11 @@ def main():
     paths = json.load(open(a.list, encoding="utf-8"))
     out = {}
     for i, p in enumerate(paths):
+        if a.pause_file and os.path.exists(a.pause_file):
+            print("PAUSED", flush=True)
+            while os.path.exists(a.pause_file):
+                time.sleep(0.3)
+            print("RESUMED", flush=True)
         try:
             x = prep(p, size)[None]
             pr = sess.run(None, {inp.name: x})[0][0]

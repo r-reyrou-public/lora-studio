@@ -76,6 +76,9 @@ func (s Settings) toINI() string {
 	fmt.Fprintf(&sb, "; 他人から受け取ったマスター画像のワークフローに含まれてよい、追加のノードの種類（カンマ区切り）。信頼できるものだけ\r\nallow_node_classes=%s\r\n\r\n", s.AllowNodes)
 	sb.WriteString("[paths]\r\n")
 	fmt.Fprintf(&sb, "comfy_url=%s\r\ncomfy_dir=%s\r\nai_toolkit=%s\r\n\r\n", s.ComfyURL, s.ComfyDir, s.AiToolkit)
+	sb.WriteString("[colab]\r\n")
+	fmt.Fprintf(&sb, "auth_mode=%s\r\nproject_id=%s\r\ndefault_gpu=%s\r\ndefault_shape=%s\r\n\r\n",
+		s.ColabAuthMode, s.ColabProjectID, s.ColabDefaultGPU, s.ColabDefaultShape)
 	sb.WriteString("[window]\r\n")
 	fmt.Fprintf(&sb, "x=%d\r\ny=%d\r\nwidth=%d\r\nheight=%d\r\nmaximized=%s\r\nvalid=%s\r\n",
 		s.Win.X, s.Win.Y, s.Win.W, s.Win.H, b2s(s.Win.Max), b2s(s.Win.Valid))
@@ -99,8 +102,23 @@ func LoadSettings() Settings {
 		s.ComfyURL = d.str("paths", "comfy_url", s.ComfyURL)
 		s.ComfyDir = d.str("paths", "comfy_dir", "")
 		s.AiToolkit = d.str("paths", "ai_toolkit", "")
+		s.ColabAuthMode = d.str("colab", "auth_mode", s.ColabAuthMode)
+		s.ColabProjectID = d.str("colab", "project_id", "")
+		s.ColabDefaultGPU = d.str("colab", "default_gpu", s.ColabDefaultGPU)
+		s.ColabDefaultShape = d.str("colab", "default_shape", s.ColabDefaultShape)
 		s.Win = WinPlace{X: d.integer("window", "x", 0), Y: d.integer("window", "y", 0), W: d.integer("window", "width", 0),
 			H: d.integer("window", "height", 0), Max: d.boolean("window", "maximized", false), Valid: d.boolean("window", "valid", false)}
+	}
+	if s.ColabAuthMode != "adc" {
+		s.ColabAuthMode = "oauth"
+	}
+	switch s.ColabDefaultGPU {
+	case "T4", "L4", "A100", "H100", "CPU":
+	default:
+		s.ColabDefaultGPU = "L4"
+	}
+	if s.ColabDefaultShape != "SHAPE_HIGHMEM" {
+		s.ColabDefaultShape = "SHAPE_STANDARD"
 	}
 	if s.Lang != "en" {
 		s.Lang = "ja"

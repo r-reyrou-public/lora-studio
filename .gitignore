@@ -5,3 +5,8 @@ tagger_env/
 *.tmp
 dbg_test.go
 dist/
+
+__pycache__/
+helpers/dataset/
+colab_auth.json
+colab_active.json

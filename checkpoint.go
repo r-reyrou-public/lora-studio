@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,6 +182,9 @@ func (p *Project) TrainBlocks() int {
 	if p.Train.Blocks > 0 {
 		return p.Train.Blocks
 	}
+	if p.Train.ModelArch != "" && p.Train.ModelArch != "anima" {
+		return 0
+	}
 	bm := strings.TrimSpace(p.Train.BaseModel)
 	if bm == "" || bm == defaultBaseModel {
 		return animaBaseBlocks
@@ -221,11 +226,261 @@ func (p *Project) StatusAgainst(name string, ref int, refWhat string) (blocks in
 
 // StatusOf: プロジェクトの、LoRA の学習の土台と比べた判定
 func (p *Project) StatusOf(name string) (blocks int, msg string, level ckLevel) {
+	if p != nil && strings.TrimSpace(p.TargetGenCheckpoint) != "" && strings.TrimSpace(name) == strings.TrimSpace(p.TargetGenCheckpoint) {
+		pl := p.BlockPlan()
+		if pl.Target > 0 && pl.Possible {
+			if pl.NeedRemap {
+				return pl.Target, Tf("利用予定の生成モデルは %d ブロックです。LoRA は %d ブロックの土台で学習し、完了後に自動で %d ブロック構造へ合わせて作成します", pl.Target, pl.Base, pl.Target), ckOK
+			}
+			return pl.Target, Tf("利用予定の生成モデルは %d ブロックです（LoRA 作成時の構造ブロック %d と一致。そのまま機能します）", pl.Target, pl.Base), ckOK
+		}
+	}
 	return p.StatusAgainst(name, p.TrainBlocks(), T("LoRA の学習の土台"))
+}
+
+// EffectiveTargetCheckpoint: 利用予定の生成モデル（未指定なら Gen.Checkpoint）
+func (p *Project) EffectiveTargetCheckpoint() string {
+	if p == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(p.TargetGenCheckpoint); s != "" {
+		return s
+	}
+	return strings.TrimSpace(p.Gen.Checkpoint)
+}
+
+// SelectTargetGenModel:
+// 利用予定の生成モデルを設定し、そのファイルの DiT 構造ブロック数を読み取って、
+// LoRA 作成時の構造ブロック設定（TargetGenBlocks / Train.TargetBlocks / Train.Blocks）を自動で決定する。
+func (p *Project) SelectTargetGenModel(ckpt string) (blocks int, plan BlockPlan) {
+	if p == nil {
+		return 0, BlockPlan{}
+	}
+	ckpt = strings.TrimSpace(ckpt)
+	p.TargetGenCheckpoint = ckpt
+	if ckpt != "" {
+		p.Gen.Checkpoint = ckpt
+	}
+	b := p.BlocksOf(ckpt)
+	p.TargetGenBlocks = b
+	p.Train.TargetBlocks = b
+
+	if b > 0 {
+		// 構造ブロックが読み取れた生成モデル（Anima DiT 系）に合わせて LoRA 作成側の構造を決定
+		if p.Train.ModelArch == "" {
+			p.Train.ModelArch = "anima"
+		}
+		if p.Train.ModelArch == "anima" {
+			switch {
+			case b == animaBaseBlocks:
+				// 標準 28 ブロック生成モデル → 28 ブロック土台で直接作成（変換不要）
+				p.Train.Blocks = animaBaseBlocks
+			case b > animaBaseBlocks:
+				// 拡張版（40 / 52 ブロック等）→ ローカル土台自体が同ブロック数なら直接学習、
+				// それ以外（標準 28 ブロックの Anima-Base 学習）は 28 ブロック土台で学習し出力を自動変換して b ブロック化
+				if localBaseBlocks := p.detectLocalBaseModelBlocks(); localBaseBlocks == b {
+					p.Train.Blocks = b
+				} else if p.Train.Blocks == 0 || p.Train.Blocks > b {
+					p.Train.Blocks = animaBaseBlocks
+				}
+			default:
+				// 28 未満の特殊モデル
+				p.Train.Blocks = b
+			}
+		}
+	}
+	return b, p.BlockPlan()
+}
+
+// detectLocalBaseModelBlocks: ローカルの Diffusers ベースモデルの transformer/config.json から num_layers を読む
+func (p *Project) detectLocalBaseModelBlocks() int {
+	bm := strings.TrimSpace(p.Train.BaseModel)
+	if bm == "" {
+		return 0
+	}
+	if st, err := os.Stat(bm); err == nil && st.IsDir() {
+		if b, err := os.ReadFile(filepath.Join(bm, "transformer", "config.json")); err == nil {
+			var c struct {
+				N int `json:"num_layers"`
+			}
+			if json.Unmarshal(b, &c) == nil && c.N > 0 {
+				return c.N
+			}
+		}
+	}
+	return 0
+}
+
+// SyncTargetGenModel: 利用予定の生成モデルの構造ブロック数を再読み取りして同期する
+func (p *Project) SyncTargetGenModel() (blocks int, changed bool) {
+	if p == nil {
+		return 0, false
+	}
+	ckpt := strings.TrimSpace(p.TargetGenCheckpoint)
+	if ckpt == "" {
+		return 0, false
+	}
+	prevTB, prevGB, prevCkpt := p.Train.TargetBlocks, p.TargetGenBlocks, p.Gen.Checkpoint
+	b, _ := p.SelectTargetGenModel(ckpt)
+	return b, p.Train.TargetBlocks != prevTB || p.TargetGenBlocks != prevGB || p.Gen.Checkpoint != prevCkpt
 }
 
 // CheckpointStatus: 生成に使うチェックポイントの判定
 func (w *Workspace) CheckpointStatus() (blocks int, msg string, good bool) {
 	b, m, lv := w.P.StatusOf(w.P.Gen.Checkpoint)
 	return b, m, lv != ckWarn
+}
+
+// LocalCheckpoints: ComfyUI の checkpoints フォルダから .safetensors 一覧を取得する（ComfyUI 未起動時でも利用可）
+func (p *Project) LocalCheckpoints() []string {
+	if p == nil || strings.TrimSpace(p.ComfyDir) == "" {
+		return nil
+	}
+	root := filepath.Join(p.ComfyDir, "models", "checkpoints")
+	st, err := os.Stat(root)
+	if err != nil || !st.IsDir() {
+		return nil
+	}
+	var out []string
+	const maxScan = 500
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".safetensors") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(root, path)
+		if rerr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		out = append(out, rel)
+		if len(out) >= maxScan {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// FindMatchingCheckpoint: 候補一覧（空ならローカルフォルダ）から、指定ブロック数 wantBlocks と一致する最適なチェックポイントを返す
+func (p *Project) FindMatchingCheckpoint(candidates []string, wantBlocks int) string {
+	if p == nil || wantBlocks <= 0 {
+		return ""
+	}
+	list := candidates
+	if len(list) == 0 {
+		list = p.LocalCheckpoints()
+	}
+	if len(list) == 0 {
+		return ""
+	}
+	curDir := strings.ToLower(filepath.ToSlash(filepath.Dir(strings.ReplaceAll(strings.TrimSpace(p.Gen.Checkpoint), `\`, "/"))))
+	if curDir == "." {
+		curDir = ""
+	}
+	var matched []string
+	seen := map[string]bool{}
+	for _, c := range list {
+		c = strings.TrimSpace(c)
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		if p.BlocksOf(c) == wantBlocks {
+			matched = append(matched, c)
+		}
+	}
+	if len(matched) == 0 {
+		return ""
+	}
+	score := func(name string) int {
+		s := 0
+		norm := strings.ToLower(filepath.ToSlash(strings.ReplaceAll(name, `\`, "/")))
+		dir := filepath.Dir(norm)
+		if dir == "." {
+			dir = ""
+		}
+		if curDir != "" && dir == curDir {
+			s += 100
+		}
+		base := filepath.Base(norm)
+		if strings.Contains(base, "base") {
+			s += 20
+		}
+		if strings.Contains(norm, "anima") {
+			s += 10
+		}
+		return s
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		si, sj := score(matched[i]), score(matched[j])
+		if si != sj {
+			return si > sj
+		}
+		return matched[i] < matched[j]
+	})
+	return matched[0]
+}
+
+// AutoSelectCompatibleCheckpoint:
+// 現在の生成用チェックポイントが未設定、または LoRA 学習の土台とブロック数が食い違っている場合、
+// 正常に LoRA が機能する同一ブロック数のチェックポイントを自動で選択する。
+// ただし利用予定の生成モデル（TargetGenCheckpoint）が明示選択されている場合はそれを尊重し、勝手に書き換えない。
+func (p *Project) AutoSelectCompatibleCheckpoint(candidates []string) (picked string, blocks int, changed bool) {
+	if p == nil || p.AllowBlockMismatch || p.DisableAutoBlockMatch {
+		return "", 0, false
+	}
+	if strings.TrimSpace(p.TargetGenCheckpoint) != "" {
+		b, _ := p.SelectTargetGenModel(p.TargetGenCheckpoint)
+		return p.TargetGenCheckpoint, b, false
+	}
+	ref := p.TrainBlocks()
+	if ref <= 0 {
+		return "", 0, false
+	}
+	cur := strings.TrimSpace(p.Gen.Checkpoint)
+	curB := p.BlocksOf(cur)
+	if cur != "" && curB == ref {
+		return cur, ref, false
+	}
+	if cur != "" && curB == 0 {
+		// 現在のファイルのブロック数を判別できない場合（別フォルダ・未確認など）は、一覧が空でないときのみ確認
+		if len(candidates) == 0 && len(p.LocalCheckpoints()) == 0 {
+			return "", 0, false
+		}
+	}
+	best := p.FindMatchingCheckpoint(candidates, ref)
+	if best == "" || best == cur {
+		return "", 0, false
+	}
+	p.Gen.Checkpoint = best
+	return best, ref, true
+}
+
+// AutoSelectVerifyCheckpoint: 検証対象 LoRA のブロック数に一致するチェックポイントを返す
+func (p *Project) AutoSelectVerifyCheckpoint(curCkpt, loraName string, candidates []string) (picked string, blocks int, changed bool) {
+	if p == nil || p.AllowBlockMismatch || p.DisableAutoBlockMatch {
+		return "", 0, false
+	}
+	ref := p.LoraBlocksByName(loraName)
+	if ref == 0 {
+		ref = p.TrainBlocks()
+	}
+	if ref <= 0 {
+		return "", 0, false
+	}
+	cur := strings.TrimSpace(curCkpt)
+	if cur == "" {
+		cur = strings.TrimSpace(p.Gen.Checkpoint)
+	}
+	if cur != "" && p.BlocksOf(cur) == ref {
+		return cur, ref, false
+	}
+	best := p.FindMatchingCheckpoint(candidates, ref)
+	if best == "" || best == cur {
+		return "", 0, false
+	}
+	return best, ref, true
 }

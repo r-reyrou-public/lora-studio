@@ -87,10 +87,12 @@ func (a *App) pageOutfits(gtx C) []layout.Widget {
 	bg := strings.Join(g.Backgrounds, ", ")
 	po := strings.Join(g.Poses, ", ")
 	cks := ""
+	items = append(items, a.targetGenModelCard("o", p))
 	items = append(items, a.cardW("生成条件",
 		a.field("チェックポイント", "g.ckpt", &g.Checkpoint, "Anima\\...safetensors", 1),
 		a.colored(checkpointHelp, colGray),
 		a.checkpointStatusLabel(),
+		a.autoBlockMatchRow("g", p),
 		a.check("対応づけのノード（Anima Remap など）を使うので、ブロック数の警告を出さない", "g.allowblk", &p.AllowBlockMismatch),
 		a.intField("ステップ数", "g.steps", &g.Steps),
 		a.floatField("cfg", "g.cfg", &g.CFG),
@@ -99,7 +101,7 @@ func (a *App) pageOutfits(gtx C) []layout.Widget {
 		a.field("ポーズ・表情（カンマ区切り）", "g.pose", &po, "", 3),
 		a.label("1つの衣装の上限（全体の %）。偏りを防ぎます。"),
 		a.intField("上限 %", "g.pct", &p.MaxOutfitPct),
-		a.intField("規定枚数（合格がこの数に届くまで繰り返す）", "g.target", &p.Target),
+		a.intField("最低枚数（合格がこの数に届くまで繰り返す。超えてもよい）", "g.target", &p.Target),
 		func(gtx C) D { _ = cks; return D{} },
 	))
 	g.Backgrounds = splitTags(bg)
@@ -125,8 +127,96 @@ func (a *App) pageOutfits(gtx C) []layout.Widget {
 
 // ---------- 生成と判定 ----------
 
+// 実行中のタスク一覧を返す（サイドバー・一括一時停止用）
+func (a *App) activeTasks() []*Task {
+	all := []*Task{a.mTask, a.s1Task, a.genTask, a.anaTask, a.vTask}
+	var out []*Task
+	for _, t := range all {
+		if t == nil {
+			continue
+		}
+		if _, _, _, _, _, r, _ := t.Snap(); r {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (a *App) togglePauseTask(t *Task) {
+	if t == nil {
+		return
+	}
+	name, _, _, _, _, running, _ := t.Snap()
+	if !running {
+		a.setStatus("現在実行中の作業はありません")
+		return
+	}
+	if t.TogglePause() {
+		a.setStatus("一時停止しました（%s）: 現在の1件が終わった位置で待機します。「再開」で続きから進められます", name)
+	} else {
+		a.setStatus("作業を再開しました（%s）", name)
+	}
+	a.invalidate()
+}
+
+func (a *App) togglePauseTasks(tasks []*Task) {
+	var running []*Task
+	anyPaused := false
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		if _, _, _, _, _, r, _ := t.Snap(); r {
+			running = append(running, t)
+			if t.Paused() {
+				anyPaused = true
+			}
+		}
+	}
+	if len(running) == 0 {
+		a.setStatus("現在実行中の作業はありません")
+		return
+	}
+	if anyPaused {
+		for _, t := range running {
+			t.Resume()
+		}
+		a.setStatus("作業を再開しました")
+	} else {
+		for _, t := range running {
+			t.Pause()
+		}
+		a.setStatus("一時停止しました: 現在の1件が終わった位置で待機します。「再開」で続きから進められます")
+	}
+	a.invalidate()
+}
+
+func (a *App) pauseResumeBtn(key string, tasks ...*Task) layout.Widget {
+	anyPaused := false
+	anyRunning := false
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		if _, _, _, _, _, r, _ := t.Snap(); r {
+			anyRunning = true
+			if t.Paused() {
+				anyPaused = true
+			}
+		}
+	}
+	if anyPaused {
+		return a.btnColorW(key, "作業を再開", colOK, func() { a.togglePauseTasks(tasks) })
+	}
+	if anyRunning {
+		return a.btnColorW(key, "一時停止", colWarn, func() { a.togglePauseTasks(tasks) })
+	}
+	return a.btnW(key, "一時停止", func() { a.togglePauseTasks(tasks) })
+}
+
 func (a *App) taskCard(title string, t *Task) layout.Widget {
 	name, done, total, msg, errs, running, eta := t.Snap()
+	paused := t.Paused()
 	return a.cardW(title, func(gtx C) D {
 		var kids []layout.FlexChild
 		if name != "" {
@@ -135,20 +225,38 @@ func (a *App) taskCard(title string, t *Task) layout.Widget {
 					frac := float32(done) / float32(total)
 					per := ""
 					if done > 0 {
-						per = Tf("  1枚あたり %s", fmtDur(time.Since(t.Started)/time.Duration(done)))
+						per = Tf("  1枚あたり %s", fmtDur(t.ActiveElapsed()/time.Duration(done)))
 					}
-					return a.progress(gtx, frac, Tf("%s: %d / %d%s  残り %s", name, done, total, per, fmtDur(eta)))
+					prefix := name
+					if paused {
+						prefix = Tf("【一時停止中】%s", name)
+					}
+					return a.progress(gtx, frac, Tf("%s: %d / %d%s  残り %s", prefix, done, total, per, fmtDur(eta)))
+				}
+				if paused {
+					return a.colored(Tf("【一時停止中】%s: %s", name, msg), colWarn)(gtx)
 				}
 				return trBody2(a.th, name+": "+msg).Layout(gtx)
 			}))
 		}
+		if paused {
+			kids = append(kids, layout.Rigid(a.colored("一時停止中です。現在の1件が終わった位置で待機しています。「作業を再開」を押すと続きから再開します。", colWarn)))
+		}
 		if msg != "" && total > 0 {
 			kids = append(kids, layout.Rigid(trCaption(a.th, msg).Layout))
+		}
+		if running {
+			kids = append(kids, layout.Rigid(vgap(4)), layout.Rigid(a.row(
+				a.pauseResumeBtn("tc.pause."+title, t),
+				a.btnColorW("tc.stop."+title, "停止", colErr, func() {
+					t.Cancel()
+					a.setStatus("作業を停止しました（%s）。完了済みのデータはそのまま残っています", name)
+				}),
+			)))
 		}
 		if errs != "" {
 			kids = append(kids, layout.Rigid(a.colored(errs, colErr)))
 		}
-		_ = running
 		t.mu.Lock()
 		th := append([]string(nil), t.Thumbs...)
 		t.mu.Unlock()
@@ -182,26 +290,43 @@ func (a *App) pageGen(gtx C) []layout.Widget {
 	need := p.Target - acc
 	genN := a.intVal("gen.n", maxInt(need, 10)+maxInt(need/2, 5))
 	items = append(items, a.cardW("1段階目（土台）",
-		a.label("マスターから、表情・角度・光の違いを約 26 枚つくり、髪・瞳のタグ付きで 1000 step 学習します（LivePortrait を使います）。"),
+		a.colored("画像生成の実行先: ローカル PC（ComfyUI + LivePortrait の起動が必要）", colWarn),
+		a.colored(Tf("タグ付け・判定の実行先（選択可）: %s [環境チェックで変更可]", a.taggerBackendInfo(p)), colAccent),
+		vgap(2),
+		a.label("工程内容: マスターから表情・角度・光の違いを約 26 枚つくり、タグ付け・判定を行います（学習自体は「学習」タブでローカル / Colab を選択可）。"),
 		a.label("すでに使いたい LoRA がある場合は、「学習」画面で土台に指定すると、この段階を省けます。"),
 		vgap(4),
-		a.row(a.btnW("g.s1", "土台の画像を生成する", func() { a.startStage1() }),
-			a.btnW("g.s1ana", "土台の画像をタグ付け・判定する", func() { a.startAnalyze(a.s1Task) })),
+		a.row(
+			a.btnW("g.s1", "土台の画像を生成する", func() { a.startStage1() }),
+			a.btnW("g.s1ana", "土台の画像をタグ付け・判定する", func() { a.startAnalyze(a.s1Task) }),
+			a.pauseResumeBtn("g.s1pause", a.s1Task),
+			a.btnColorW("g.s1stop", "停止", colErr, func() {
+				a.s1Task.Cancel()
+				a.setStatus("土台の作業を停止しました。完了済みの画像は残っています")
+			}),
+		),
 	))
 	items = append(items, a.taskCard("土台の進み具合", a.s1Task))
 	items = append(items, a.cardW("2段階目（衣装入りの生成）",
-		a.label(Tf("合格 %d / %d 枚。あと %d 枚が必要です。自動除外・目視の落選を見込んで、多めに生成します。", acc, p.Target, maxInt(need, 0))),
+		a.colored("画像生成の実行先: ローカル PC（ComfyUI の起動が必要）", colWarn),
+		a.colored(Tf("タグ付け・判定の実行先（選択可）: %s [環境チェックで変更可]", a.taggerBackendInfo(p)), colAccent),
+		vgap(2),
+		a.label("工程内容: 衣装・ポーズ・背景を変えた学習用画像を生成し、WD タガーでタグ付けと自動除外を行います。"),
+		a.label(Tf("合格 %d 枚（最低 %d 枚）。最低枚数まで、あと %d 枚です。自動除外・目視の落選を見込んで、多めに生成します。", acc, p.Target, maxInt(need, 0))),
 		a.field("生成する枚数", "gen.n.f", &a.genNStr, fmt.Sprint(genN), 1),
 		a.label(Tf("使う LoRA: %s", loraSummary(a.stage2Loras()))),
 		vgap(4),
-		a.row(a.btnW("g.gen", "生成する", func() { a.startGenerate(atoiDef(a.genNStr, genN)) }),
+		a.row(
+			a.btnW("g.gen", "生成する", func() { a.startGenerate(atoiDef(a.genNStr, genN)) }),
 			a.btnW("g.ana", "生成済みを判定する（タグ付け→自動除外）", func() { a.startAnalyze(a.anaTask) }),
-			a.btnW("g.stop", "一時停止", func() {
+			a.pauseResumeBtn("g.pause", a.genTask, a.anaTask, a.s1Task),
+			a.btnColorW("g.stop", "停止", colErr, func() {
 				a.genTask.Cancel()
 				a.anaTask.Cancel()
 				a.s1Task.Cancel()
-				a.setStatus("一時停止しました。再開すると、未完了分から続けます")
-			})),
+				a.setStatus("作業を停止しました。完了済みのデータはそのまま残っています")
+			}),
+		),
 	))
 	items = append(items, a.taskCard("生成の進み具合", a.genTask), a.taskCard("判定の進み具合", a.anaTask))
 	items = append(items, a.cardW("枚数の内訳",
@@ -262,6 +387,11 @@ func (a *App) stage2Loras() []LoraSel {
 
 func (a *App) startStage1() {
 	w := a.ws
+	if picked, b, ok := w.P.AutoSelectCompatibleCheckpoint(nil); ok {
+		a.resetEditors()
+		_ = w.Save()
+		a.setStatus("ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+	}
 	if b, msg, good := w.CheckpointStatus(); b > 0 && !good {
 		a.setStatus("警告: %s", msg) // 止めはしない（対応づけのノードを使う場合もある）
 	}
@@ -284,7 +414,9 @@ func (a *App) startStage1() {
 	go func() {
 		defer handlePanic()
 		err := w.GenerateStage1(t, py)
-		if err == nil {
+		if t.Cancelled() {
+			a.setStatus("土台の生成を停止しました。完了済みの画像は残っています")
+		} else if err == nil {
 			t.Set(26, 26, "完了")
 			beep()
 			a.setStatus("土台の画像の生成が終わりました。続けて、タグ付け・判定してください")
@@ -299,6 +431,11 @@ func (a *App) startStage1() {
 
 func (a *App) startGenerate(n int) {
 	w := a.ws
+	if picked, b, ok := w.P.AutoSelectCompatibleCheckpoint(nil); ok {
+		a.resetEditors()
+		_ = w.Save()
+		a.setStatus("ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+	}
 	if b, msg, good := w.CheckpointStatus(); b > 0 && !good {
 		a.setStatus("警告: %s", msg) // 止めはしない（対応づけのノードを使う場合もある）
 	}
@@ -322,7 +459,9 @@ func (a *App) startGenerate(n int) {
 	go func() {
 		defer handlePanic()
 		err := w.GenerateOutfits(c, n, loras, 2, t)
-		if err != nil {
+		if t.Cancelled() {
+			a.setStatus("生成を停止しました。生成済みの画像はそのまま残っています")
+		} else if err != nil {
 			a.setStatus("エラー: %s", err)
 		} else {
 			beep()
@@ -343,7 +482,9 @@ func (a *App) startAnalyze(t *Task) {
 	go func() {
 		defer handlePanic()
 		err := w.AnalyzeNew(a.tagger, t)
-		if err != nil {
+		if t.Cancelled() {
+			a.setStatus("判定を停止しました。判定済みの分は保存されています")
+		} else if err != nil {
 			a.setStatus("エラー: %s", err)
 		} else {
 			beep()
@@ -479,7 +620,7 @@ func (a *App) pageReview(gtx C) D {
 	head := func(gtx C) D {
 		return a.card(gtx, "", func(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(trH6(a.th, Tf("%s  採用 %d / 規定 %d  除外 %d", pr, acc, w.P.Target, rej)).Layout),
+				layout.Rigid(trH6(a.th, Tf("%s  採用 %d / 最低 %d  除外 %d", pr, acc, w.P.Target, rej)).Layout),
 				layout.Rigid(func(gtx C) D {
 					if im, ok := w.Img(r.key); rev > 0 && ok && im.Status == StReview {
 						return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, a.colored("★ 要確認の画像です（髪の周辺・瞳など、怪しい点があります）", colWarn))
@@ -493,9 +634,9 @@ func (a *App) pageReview(gtx C) D {
 		if r.key == "" {
 			msg := "判定待ちの画像はありません。"
 			if acc >= w.P.Target {
-				msg = "規定枚数に達しました。「学習」に進めます。"
+				msg = "最低枚数に達しました。「学習」に進めます（さらに増やしても構いません）。"
 			} else if pend == 0 {
-				msg = Tf("規定枚数まであと %d 枚です。「生成と判定」で、追加の生成をしてください。", w.P.Target-acc)
+				msg = Tf("最低枚数まであと %d 枚です。「生成と判定」で、追加の生成をしてください。", w.P.Target-acc)
 			}
 			return a.card(gtx, "", trH6(a.th, msg).Layout)
 		}

@@ -34,8 +34,53 @@ func (a *App) verifyItems(saved []string) []layout.Widget {
 		a.field("検証する LoRA", "v.loras", &a.verifyLoras, "Anima/名前（1 行に 1 つ）", 3),
 		a.field("検証に使うチェックポイント（空ならプロジェクトのもの）", "v.ckpt", &w.VerifyCkpt, "Anima\\...safetensors", 1),
 		a.verifyCkptLabel(),
+		a.row(a.btnW("v.autoselect", "検証用に一致するチェックポイントを自動選択", func() {
+			firstLora := ""
+			for _, ln := range strings.Split(a.verifyLoras, "\n") {
+				if ln = strings.TrimSpace(ln); ln != "" {
+					firstLora = ln
+					break
+				}
+			}
+			prevDisable := w.P.DisableAutoBlockMatch
+			prevAllow := w.P.AllowBlockMismatch
+			w.P.DisableAutoBlockMatch = false
+			w.P.AllowBlockMismatch = false
+			picked, b, ok := w.P.AutoSelectVerifyCheckpoint(w.VerifyCkpt, firstLora, nil)
+			w.P.DisableAutoBlockMatch = prevDisable
+			w.P.AllowBlockMismatch = prevAllow
+			if ok {
+				w.VerifyCkpt = picked
+				a.setEditor("v.ckpt", picked)
+				a.resetEditors()
+				a.setStatus("検証用にブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+				return
+			}
+			ref := w.P.LoraBlocksByName(firstLora)
+			if ref == 0 {
+				ref = w.P.TrainBlocks()
+			}
+			cur := strings.TrimSpace(w.VerifyCkpt)
+			if cur == "" {
+				cur = strings.TrimSpace(w.P.Gen.Checkpoint)
+			}
+			if ref > 0 && w.P.BlocksOf(cur) == ref {
+				a.setStatus("現在のチェックポイントはすでに %d ブロックで一致しています", ref)
+			} else if ref > 0 {
+				a.setStatus("一致する %d ブロックのチェックポイントが checkpoints フォルダに見つかりませんでした", ref)
+			} else {
+				a.setStatus("学習の土台のブロック数が不明なため、自動選択できません")
+			}
+		})),
 		vgap(4),
-		a.row(a.btnW("v.run", "検証生成を実行", func() { a.startVerify() }), a.btnW("v.stop", "停止", func() { a.vTask.Cancel() })),
+		a.row(
+			a.btnW("v.run", "検証生成を実行", func() { a.startVerify() }),
+			a.pauseResumeBtn("v.pause", a.vTask),
+			a.btnColorW("v.stop", "停止", colErr, func() {
+				a.vTask.Cancel()
+				a.setStatus("検証を停止しました")
+			}),
+		),
 	))
 	items = append(items, a.taskCard("検証の進み具合", a.vTask))
 	sum := SummarizeVerify(a.verifyRows)
@@ -86,13 +131,21 @@ func (a *App) startVerify() {
 		a.setStatus("エラー: 検証する LoRA がありません")
 		return
 	}
+	if picked, b, ok := w.P.AutoSelectVerifyCheckpoint(w.VerifyCkpt, loras[0], nil); ok {
+		w.VerifyCkpt = picked
+		a.setEditor("v.ckpt", picked)
+		a.resetEditors()
+		a.setStatus("検証用にブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+	}
 	_ = w.Save()
 	c := NewComfy(w.P.ComfyURL)
 	t.Start("検証", len(loras)*2*4)
 	go func() {
 		defer handlePanic()
 		err := w.RunVerify(c, a.tagger, loras, t)
-		if err != nil {
+		if t.Cancelled() {
+			a.setStatus("検証を停止しました")
+		} else if err != nil {
 			a.setStatus("エラー: %s", err)
 		} else {
 			a.verifyRows = w.LoadVerify()

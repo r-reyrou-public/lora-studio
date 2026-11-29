@@ -140,11 +140,10 @@ func (w *Workspace) GenerateMasterCandidates(c *Comfy, t *Task) error {
 		return err
 	}
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
-	type job struct{ id, file string }
-	var jobs []job
+	done := 0
 	t.Set(0, g.Count, T("ComfyUI に投入中"))
 	for i := 0; i < g.Count; i++ {
-		if t.Cancelled() {
+		if t.WaitIfPaused() {
 			break
 		}
 		seed := g.Seed + i
@@ -152,39 +151,33 @@ func (w *Workspace) GenerateMasterCandidates(c *Comfy, t *Task) error {
 			seed = rnd.Intn(1 << 30)
 		}
 		file := fmt.Sprintf("cand_%d_%d.png", time.Now().Unix(), seed)
+		t.Set(done, g.Count, Tf("生成中 %d / %d", done+1, g.Count))
 		id, err := c.Submit(BuildMasterPrompt(w.P, seed, fmt.Sprintf("lorastudio/%s/master_%d", w.P.Name, seed)))
 		if err != nil {
 			return Te("投入に失敗: %w", err)
 		}
-		jobs = append(jobs, job{id, file})
-	}
-	done := 0
-	pending := jobs
-	sw := &stallWatch{}
-	for len(pending) > 0 && !t.Cancelled() {
-		time.Sleep(2 * time.Second)
-		var rest []job
-		for _, j := range pending {
-			ok, imgs, err := c.History(j.id)
+		sw := &stallWatch{}
+		for !t.Cancelled() {
+			time.Sleep(2 * time.Second)
+			ok, imgs, err := c.History(id)
 			if err != nil {
 				return err
 			}
 			if !ok || len(imgs) == 0 {
-				rest = append(rest, j)
+				if sw.check(c, 1) {
+					return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", g.Count-done)
+				}
 				continue
 			}
-			dst := filepath.Join(w.candDir(), j.file)
+			dst := filepath.Join(w.candDir(), file)
 			if err := c.Download(imgs[0], dst); err != nil {
 				return err
 			}
 			t.AddThumb(dst)
 			done++
+			t.Set(done, g.Count, Tf("生成中 %d / %d", done, g.Count))
+			break
 		}
-		pending = rest
-		if len(rest) > 0 && sw.check(c, len(rest)) {
-			return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", len(rest))
-		}
-		t.Set(done, len(jobs), Tf("生成中 %d / %d", done, len(jobs)))
 	}
 	return nil
 }

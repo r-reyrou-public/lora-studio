@@ -33,10 +33,104 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 	w := a.ws
 	p := w.P
 	tr := &p.Train
+	if tr.Backend == "" {
+		tr.Backend = "local"
+	}
+	if tr.ModelArch == "" {
+		tr.ModelArch = "anima"
+	}
+	if tr.ModelPreset == "" {
+		tr.ModelPreset = MatchTrainModelPreset(tr.BaseModel, tr.ModelArch)
+	}
+	if tr.ColabGPU == "" {
+		tr.ColabGPU = firstNonEmpty(a.set.ColabDefaultGPU, "L4")
+	}
+	if tr.ColabShape == "" {
+		tr.ColabShape = firstNonEmpty(a.set.ColabDefaultShape, "SHAPE_STANDARD")
+	}
+
+	presets := TrainModelPresets()
+	modelOpts := make([][2]string, 0, len(presets))
+	for _, mp := range presets {
+		modelOpts = append(modelOpts, [2]string{mp.ID, mp.Label})
+	}
+	curPreset := tr.ModelPreset
+	selPreset, _ := FindTrainModelPreset(curPreset)
+
+	trainDst, trainCol := a.trainBackendInfo(p)
+	var backendWidgets []layout.Widget
+	backendWidgets = append(backendWidgets,
+		a.colored(Tf("現在の学習の実行先（選択中）: %s", trainDst), trainCol),
+		a.label("工程内容: 選別済みデータセットから LoRA を学習します（下のボタンでローカル PC / Google Colab を切り替えられます）。"),
+		vgap(4),
+		a.label("学習の実行先（選択可）:"),
+		a.choice("t.backend", tr.Backend, [][2]string{{"local", "ローカル (ai-toolkit)"}, {"colab", "Google Colab"}}, func(v string) {
+			tr.Backend = v
+			_ = w.Save()
+		}),
+		vgap(6),
+		a.label("呼び出す学習モデル (選択方式):"),
+		a.wrapChoices("t.modelpreset", curPreset, modelOpts, 3, func(v string) {
+			tr.ModelPreset = v
+			if mp, ok := FindTrainModelPreset(v); ok && mp.ID != "custom" {
+				tr.ModelArch = mp.Arch
+				tr.BaseModel = mp.BaseModel
+				tr.Blocks = mp.Blocks
+				if len(mp.Resolution) == 2 {
+					tr.Resolution = append([]int(nil), mp.Resolution...)
+				}
+				if strings.TrimSpace(p.TargetGenCheckpoint) != "" {
+					p.SelectTargetGenModel(p.TargetGenCheckpoint)
+				} else if picked, b, ok := p.AutoSelectCompatibleCheckpoint(nil); ok {
+					a.setStatus("ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+				}
+				a.resetEditors()
+			} else if v == "custom" && tr.ModelArch == "" {
+				tr.ModelArch = "anima"
+			}
+			_ = w.Save()
+		}),
+	)
+	if selPreset.Note != "" {
+		backendWidgets = append(backendWidgets, a.colored(Tf("選択中モデル案内: %s (推奨 GPU: %s)", selPreset.Note, selPreset.RecommendGPU), colGray))
+	}
+	if selPreset.NeedHFToken {
+		st, _ := LoadColabAuth()
+		if strings.TrimSpace(st.HFToken) == "" {
+			backendWidgets = append(backendWidgets, a.colored("注意: このモデルは Hugging Face の利用規約同意と HF トークン設定が必要です（「Colab・ログ」画面で設定できます）。", colWarn))
+		}
+	}
+	if curPreset == "custom" {
+		backendWidgets = append(backendWidgets,
+			vgap(4),
+			a.label("カスタムモデルのアーキテクチャ:"),
+			a.choice("t.arch", tr.ModelArch, [][2]string{{"anima", "Anima"}, {"flux", "FLUX"}, {"sdxl", "SDXL"}, {"qwen_image", "Qwen-Image"}}, func(v string) {
+				tr.ModelArch = v
+				_ = w.Save()
+			}),
+		)
+	}
+	if tr.Backend == "colab" {
+		authTxt, authCol := colabAuthStatusText(a.set)
+		backendWidgets = append(backendWidgets,
+			vgap(6),
+			a.colabGPUWidget(&tr.ColabGPU, &tr.ColabShape),
+			vgap(4),
+			a.row(
+				a.colored(authTxt, authCol),
+				a.btnW("t.opencolab", "Colab・ログ設定を開く", func() { a.page = 8 }),
+			),
+		)
+	}
+
 	var items []layout.Widget
+	items = append(items, a.targetGenModelCard("tr", p))
 	pl := p.BlockPlan()
-	items = append(items, a.cardW("学習の設定",
+	settingWidgets := append([]layout.Widget{}, backendWidgets...)
+	settingWidgets = append(settingWidgets,
+		vgap(6),
 		a.colored(pl.Msg, levelColor(pl.Level)),
+		a.autoBlockMatchRow("t", p),
 		vgap(4),
 		a.intField("土台のステップ数", "t.s1", &tr.Stage1Steps),
 		a.intField("本学習のステップ数", "t.s2", &tr.Stage2Steps),
@@ -49,11 +143,33 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 		a.colored(Tf("現在の判定: %d ブロック。生成に使うチェックポイントと、この数が同じだと、LoRA が正しく効きます（違うと、ブロックの番号がずれます）。拡張版（40・52 ブロック）を土台に学習する場合は、その数を入れてください", p.TrainBlocks()), colGray),
 		a.colored("学習用のベースモデルです（ai-toolkit が読み込む、Hugging Face 上のモデル名）。画像生成用のチェックポイントとは、別のものです。", colGray),
 		a.field("既存の土台 LoRA（あれば、1段階目を省けます）", "t.baselora", &p.BaseLora, "例: Anima/my_char_anima_000002000", 1),
-		a.btnW("t.save.b", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
-	))
+		a.btnW("t.save.b", "保存", func() {
+			if strings.TrimSpace(p.TargetGenCheckpoint) != "" {
+				p.SelectTargetGenModel(p.TargetGenCheckpoint)
+			} else if picked, b, ok := p.AutoSelectCompatibleCheckpoint(nil); ok {
+				a.resetEditors()
+				_ = w.Save()
+				a.setStatus("保存し、ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+				return
+			}
+			_ = w.Save()
+			a.setStatus("保存しました")
+		}),
+	)
+	items = append(items, a.cardW("学習の設定", settingWidgets...))
+
 	s1, s2 := w.trainNames()
 	items = append(items, a.trainBlock("1段階目 土台の学習", s1, 1, tr.Stage1Steps))
 	items = append(items, a.trainBlock("2段階目 本学習（ゼロから学習。土台の画像も、最終データに入れます）", s2, 2, tr.Stage2Steps))
+
+	snap := a.colab.Snapshot()
+	if tr.Backend == "colab" || snap.Running || snap.Terminating || snap.LastTerm != nil || snap.UnverifiedAlert {
+		items = append(items, a.colabStatusAndChecksCard())
+		if snap.Running || snap.UnverifiedAlert || snap.RuntimeName != "" {
+			items = append(items, a.colabManualStopCard())
+		}
+	}
+	items = append(items, a.colabLogViewerCard(240))
 	return items
 }
 
@@ -61,14 +177,33 @@ func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
 	w := a.ws
 	logp := w.path("logs", "train_"+name+".log")
 	tp := ReadTrainProgress(logp)
-	alive := w.TrainingAlive(name)
+	colabAlive := a.colab.IsJobRunning(name)
+	alive := w.TrainingAlive(name) || colabAlive
 	files := a.trainFiles(stage)
 	saved := w.SavedLoras(name)
+	trainDst, trainCol := a.trainBackendInfo(w.P)
+	stageDesc := "工程内容: 土台の採用画像から 1段階目の土台 LoRA を学習します。"
+	if stage == 2 {
+		stageDesc = "工程内容: 土台＋衣装入りの採用画像をまとめてゼロから本番 LoRA を学習します。"
+	}
 	var ws []layout.Widget
+	ws = append(ws,
+		a.label(stageDesc),
+		a.colored(Tf("実行先（選択中）: %s  /  モデル: %s", trainDst, w.P.Train.BaseModel), trainCol),
+	)
+	if w.P.Train.Backend == "colab" {
+		ws = append(ws, a.colored("※ Google Colab で実行するため、ローカルの ComfyUI・ai-toolkit の起動は不要です。", colGray))
+	} else {
+		ws = append(ws, a.colored("※ ローカル PC の ai-toolkit と GPU を使います（上の「学習の実行先」で Google Colab へ変更可）。", colGray))
+	}
 	ws = append(ws, a.label(Tf("学習に使う画像: %d 枚", len(files))))
 	if a.train.confirm == name {
+		confirmText := Tf("確認: ComfyUI のモデルを解放し、約 %d ステップの学習を始めます（%.0f 秒/ステップの目安で、数時間かかります）。学習中は、ComfyUI の生成を使わないでください。", steps, 6.0)
+		if w.P.Train.Backend == "colab" {
+			confirmText = Tf("確認: Google Colab (%s / %s) で %s を約 %d ステップ学習します。完了・中断時は 3重終了チェックで自動終了します。", w.P.Train.ColabGPU, w.P.Train.ColabShape, w.P.Train.BaseModel, steps)
+		}
 		ws = append(ws,
-			a.colored(Tf("確認: ComfyUI のモデルを解放し、約 %d ステップの学習を始めます（%.0f 秒/ステップの目安で、数時間かかります）。学習中は、ComfyUI の生成を使わないでください。", steps, 6.0), colWarn),
+			a.colored(confirmText, colWarn),
 			a.row(a.btnW("tr.go."+name, "開始する", func() { a.startTrain(name, stage, steps) }),
 				a.btnW("tr.cancel."+name, "やめる", func() { a.train.confirm = "" })))
 	} else {
@@ -87,7 +222,9 @@ func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
 				frac = float32(tp.Step) / float32(tp.Total)
 			}
 			st := "停止"
-			if alive {
+			if colabAlive {
+				st = colabPhaseLabel(a.colab.Snapshot().Phase)
+			} else if alive {
 				st = "学習中"
 			} else if tp.Done {
 				st = "完了"
@@ -99,25 +236,52 @@ func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
 		if tp.Err != "" {
 			ws = append(ws, a.colored(tp.Err, colErr))
 		}
-		if alive && !tp.Done {
+		if alive && !tp.Done && !colabAlive {
 			if d := TrainLogStale(logp); d > 30*time.Minute {
 				ws = append(ws, a.colored(Tf("ログが %s 以上、更新されていません。学習が止まっている可能性があります（GPU の使用率とログを確認し、必要なら「学習を止める」で止めてください）", fmtDur(d)), colWarn))
 			}
 		}
 	}
-	if alive {
+	if colabAlive {
+		ws = append(ws, a.row(
+			a.btnW("tr.cbstop."+name, "手動終了コマンドを送信（保存済み回収して 3重終了）", func() {
+				a.colab.ManualStopJob(true)
+				a.setStatus("Colab へ手動終了コマンドを送信しました")
+			}),
+			a.btnW("tr.cbforce."+name, "即時強制終了", func() {
+				a.colab.ManualStopJob(false)
+				a.setStatus("Colab へ即時強制終了コマンドを送信しました")
+			}),
+		))
+	} else if alive {
 		ws = append(ws, a.btnW("tr.stop."+name, "学習を止める", func() {
 			w.StopTraining(name)
 			a.setStatus("学習を止めました（保存済みのステップは残っています）")
 		}))
 	}
 	if len(saved) > 0 {
+		pl := w.P.BlockPlan()
 		ws = append(ws, a.label("保存済み:"))
 		for _, f := range saved {
 			f := f
 			row := []layout.Widget{a.label(filepath.Base(f))}
 			if stage == 1 {
 				row = append(row, a.btnW("tr.use."+f, "これを土台にする", func() { a.useAsBase(f) }))
+			}
+			if pl.NeedRemap && pl.Possible && !strings.Contains(filepath.Base(f), Tf("_blk%d", pl.Target)) {
+				targetB := pl.Target
+				row = append(row, a.btnW("tr.conv."+f, Tf("%d ブロック用に変換", targetB), func() {
+					go func() {
+						defer handlePanic()
+						cf, info, err := w.ConvertForTarget(f)
+						if err != nil {
+							a.setStatus("エラー: %s", err)
+							return
+						}
+						w.invalidateCache("saved:" + name)
+						a.setStatus("変換しました: %s（%s）", filepath.Base(cf), info)
+					}()
+				}))
 			}
 			ws = append(ws, a.row(row...))
 		}
@@ -152,6 +316,26 @@ func (a *App) startTrain(name string, stage, steps int) {
 	w := a.ws
 	w.P.Sanitize()
 	a.train.confirm, a.train.msg = "", ""
+	if w.P.Train.Backend == "colab" {
+		gpu := w.P.Train.ColabGPU
+		shape := w.P.Train.ColabShape
+		if gpu == "" {
+			gpu = firstNonEmpty(a.set.ColabDefaultGPU, "L4")
+		}
+		if shape == "" {
+			shape = firstNonEmpty(a.set.ColabDefaultShape, "SHAPE_STANDARD")
+		}
+		go func() {
+			defer handlePanic()
+			if err := a.colab.StartJob(w, name, stage, steps, gpu, shape); err != nil {
+				a.train.msg = err.Error()
+				a.invalidate()
+				return
+			}
+			a.setStatus("Colab 学習を開始しました: %s（%d ステップ / %s）", name, steps, gpu)
+		}()
+		return
+	}
 	files := a.trainFiles(stage)
 	go func() {
 		defer handlePanic()
@@ -301,6 +485,7 @@ func (a *App) pageDone(gtx C) []layout.Widget {
 		rows = append(rows, a.label(filepath.Base(f)))
 	}
 	rows = append(rows,
+		a.colored("工程内容: 完成した LoRA を ComfyUI へ配置し、LoraManager へ登録・検証画像を生成します。 / 実行先: ローカル PC（ComfyUI）", colGray),
 		a.label(Tf("出力先: %s", w.path("loras", "_train", s2))),
 		a.label(Tf("ComfyUI への配置先: %s", filepath.Join(p.ComfyDir, "models", "loras", "Anima"))),
 		vgap(4),

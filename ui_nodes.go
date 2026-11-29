@@ -49,9 +49,14 @@ func (a *App) loadMaster(f string) {
 	if len(p.Gen.Loras) == 0 && len(mi.Loras) > 0 {
 		p.Gen.Loras = mi.Loras
 	}
+	picked, b, autoChanged := p.AutoSelectCompatibleCheckpoint(nil)
 	a.resetEditors()
 	_ = w.Save()
-	a.setStatus("マスターを読み込みました（特徴・画風・ネガティブ・LoRA・生成条件を取り出しました）")
+	if autoChanged {
+		a.setStatus("マスターを読み込み、ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック）", picked, b)
+	} else {
+		a.setStatus("マスターを読み込みました（特徴・画風・ネガティブ・LoRA・生成条件を取り出しました）")
+	}
 }
 
 // allowNodes: 利用者が確かめたノードの種類を、設定に足して保存する

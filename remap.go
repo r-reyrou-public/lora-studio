@@ -370,7 +370,7 @@ type BlockPlan struct {
 //	土台 < 対象     → 土台で学習し、完了後に、対象のブロック数向けに自動で変換する
 //	土台 > 対象     → 変換できない（警告）
 func (p *Project) BlockPlan() BlockPlan {
-	pl := BlockPlan{Target: p.BlocksOf(p.Gen.Checkpoint), Base: p.TrainBlocks()}
+	pl := BlockPlan{Target: p.BlocksOf(p.EffectiveTargetCheckpoint()), Base: p.TrainBlocks()}
 	switch {
 	case pl.Target == 0:
 		pl.Msg, pl.Level = T("生成に使うチェックポイントのブロック数を調べられないため、合わせ方を決められません（チェックポイントを選んでください）"), ckInfo
@@ -394,7 +394,7 @@ func (p *Project) BlockPlan() BlockPlan {
 // すでに同じ構造なら、元のファイルを返す。変換したファイルは、同じフォルダに「元の名前_blk<ブロック数>.safetensors」で作る
 func (w *Workspace) ConvertForTarget(src string) (string, string, error) {
 	p := w.P
-	tp := p.checkpointPath(p.Gen.Checkpoint)
+	tp := p.checkpointPath(p.EffectiveTargetCheckpoint())
 	if tp == "" {
 		return "", "", Te("生成に使うチェックポイントが、見つかりません")
 	}

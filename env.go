@@ -67,7 +67,9 @@ func RunChecks(p *Project, workRoot string, tg *TaggerEnv) []CheckItem {
 			add("生成用モデル", "チェックポイント", Missing, "checkpoints フォルダに Anima 系のモデルを置いてください（入手先とライセンスは、各自で確認）", "", true)
 		} else {
 			add("生成用モデル", "チェックポイント", OK, Tf("%d 個（例: %s）", len(cks), cks[0]), "", true)
-			if p.Gen.Checkpoint != "" {
+			if picked, b, ok := p.AutoSelectCompatibleCheckpoint(cks); ok {
+				add("生成用モデル", "チェックポイントの構造", OK, Tf("ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック。LoRA が正しく効きます）", picked, b), "", false)
+			} else if p.Gen.Checkpoint != "" {
 				if b, msg, st := p.StatusOf(p.Gen.Checkpoint); b > 0 {
 					lv := OK
 					if st == ckWarn {
@@ -84,6 +86,19 @@ func RunChecks(p *Project, workRoot string, tg *TaggerEnv) []CheckItem {
 		add("ComfyUI", "フォルダ", Missing, Tf("ComfyUI のフォルダが見つかりません: %s（設定で場所を指定）", p.ComfyDir), "", true)
 	} else {
 		add("ComfyUI", "フォルダ", OK, p.ComfyDir, "", true)
+		if !c.Alive() {
+			if picked, b, ok := p.AutoSelectCompatibleCheckpoint(nil); ok {
+				add("生成用モデル", "チェックポイントの構造", OK, Tf("ブロック数が一致するチェックポイントを自動選択しました: %s（%d ブロック。LoRA が正しく効きます）", picked, b), "", false)
+			} else if p.Gen.Checkpoint != "" {
+				if b, msg, st := p.StatusOf(p.Gen.Checkpoint); b > 0 {
+					lv := OK
+					if st == ckWarn {
+						lv = Warn
+					}
+					add("生成用モデル", "チェックポイントの構造", lv, msg, "", false)
+				}
+			}
+		}
 	}
 	// 学習用
 	py := filepath.Join(p.AiToolkit, "venv", "Scripts", "python.exe")

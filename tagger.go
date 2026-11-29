@@ -179,17 +179,30 @@ func runLogged(log func(string), name string, args ...string) error {
 
 // Tag: 画像のパスの一覧を渡し、{パス: {タグ: 確信度}} を受け取る
 func (t *TaggerEnv) Tag(paths []string, gpu bool, progress func(done, total int)) (map[string]map[string]float64, error) {
+	return t.TagTask(paths, gpu, nil, progress)
+}
+
+// TagTask: 一時停止・キャンセルに対応したタグ付け実行
+func (t *TaggerEnv) TagTask(paths []string, gpu bool, task *Task, progress func(done, total int)) (map[string]map[string]float64, error) {
+	if task != nil && task.WaitIfPaused() {
+		return nil, nil
+	}
 	tmp, _ := os.MkdirTemp("", "tagger")
 	defer os.RemoveAll(tmp)
 	in := filepath.Join(tmp, "in.json")
 	outp := filepath.Join(tmp, "out.json")
+	pauseFile := filepath.Join(tmp, "pause.flag")
 	b, _ := json.Marshal(paths)
 	if err := os.WriteFile(in, b, 0o644); err != nil {
 		return nil, err
 	}
-	args := []string{"-X", "utf8", filepath.Join(toolDir(), "helpers", "tagger.py"), "--model", t.Model(), "--tags", t.Tags(), "--list", in, "--out", outp, "--cascade", t.Cascade()}
+	args := []string{"-X", "utf8", filepath.Join(toolDir(), "helpers", "tagger.py"), "--model", t.Model(), "--tags", t.Tags(), "--list", in, "--out", outp, "--cascade", t.Cascade(), "--pause-file", pauseFile}
 	if gpu {
 		args = append(args, "--gpu")
+	}
+	if task != nil {
+		task.SetPauseFile(pauseFile)
+		defer task.ClearPauseFile()
 	}
 	cmd := exec.Command(t.Python(), args...)
 	hideWindow(cmd)
@@ -199,15 +212,43 @@ func (t *TaggerEnv) Tag(paths []string, gpu bool, progress func(done, total int)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	doneWatch := make(chan struct{})
+	if task != nil {
+		go func() {
+			tk := time.NewTicker(200 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-doneWatch:
+					return
+				case <-tk.C:
+					if task.Cancelled() {
+						_ = cmd.Process.Kill()
+						return
+					}
+				}
+			}
+		}()
+	}
 	sc := bufio.NewScanner(so)
 	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "PAUSED" && task != nil {
+			task.Set(task.Done, task.Total, T("一時停止中（再開待ち）"))
+			continue
+		}
 		var d, n int
-		if _, err := fmt.Sscanf(sc.Text(), "PROGRESS %d/%d", &d, &n); err == nil && progress != nil {
+		if _, err := fmt.Sscanf(line, "PROGRESS %d/%d", &d, &n); err == nil && progress != nil {
 			progress(d, n)
 		}
 	}
-	if err := cmd.Wait(); err != nil {
-		return nil, Te("タガーが失敗: %v %s", err, stderr.String())
+	waitErr := cmd.Wait()
+	close(doneWatch)
+	if task != nil && task.Cancelled() {
+		return nil, nil
+	}
+	if waitErr != nil {
+		return nil, Te("タガーが失敗: %v %s", waitErr, stderr.String())
 	}
 	var res map[string]map[string]float64
 	rb, err := os.ReadFile(outp)

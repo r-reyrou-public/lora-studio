@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -204,4 +206,44 @@ func windowRect(hwnd uintptr) (x, y, w, h int) {
 func moveWindow(hwnd uintptr, x, y int) {
 	const swpNoSize, swpNoZOrder, swpNoActivate = 0x1, 0x4, 0x10
 	pSetWindowPos.Call(hwnd, 0, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoZOrder|swpNoActivate)
+}
+
+var pShellExecuteW = syscall.NewLazyDLL("shell32.dll").NewProc("ShellExecuteW")
+
+// openURLInBrowser: ShellExecuteW を直接呼び出して既定ブラウザを開く（hideWindow を使わない）
+func openURLInBrowser(u string) error {
+	if !strings.HasPrefix(u, "https://") {
+		return Te("不正な URL スキームです（https のみ許可）")
+	}
+	for _, r := range u {
+		if r <= 0x20 || r == 0x7f || r == '"' || r == '\'' || r == '<' || r == '>' {
+			return Te("URL に不正な文字が含まれています")
+		}
+	}
+	verb, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	target, err := syscall.UTF16PtrFromString(u)
+	if err != nil {
+		return err
+	}
+	r, _, callErr := pShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(target)),
+		0,
+		0,
+		swNormal,
+	)
+	if r > 32 {
+		return nil
+	}
+	// フォールバック: hideWindow を付けずに explorer.exe で開く
+	cmd := exec.Command("explorer.exe", u)
+	if ferr := cmd.Start(); ferr == nil {
+		return nil
+	} else {
+		return Te("ブラウザを開けませんでした (ShellExecute=%d: %v / explorer: %v)", r, callErr, ferr)
+	}
 }

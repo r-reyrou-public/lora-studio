@@ -50,16 +50,22 @@ type GenSettings struct {
 }
 
 type TrainSettings struct {
-	Stage1Steps int     `json:"stage1_steps"`
-	Stage2Steps int     `json:"stage2_steps"`
-	SaveEvery   int     `json:"save_every"` // 0=最終のみ
-	LR          float64 `json:"lr"`
-	Rank        int     `json:"rank"`
-	Alpha       int     `json:"alpha"`
-	Resolution  []int   `json:"resolution"`
-	Repeats     int     `json:"repeats"`
-	BaseModel   string  `json:"base_model"`
-	Blocks      int     `json:"blocks"` // 学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）
+	Stage1Steps  int     `json:"stage1_steps"`
+	Stage2Steps  int     `json:"stage2_steps"`
+	SaveEvery    int     `json:"save_every"` // 0=最終のみ
+	LR           float64 `json:"lr"`
+	Rank         int     `json:"rank"`
+	Alpha        int     `json:"alpha"`
+	Resolution   []int   `json:"resolution"`
+	Repeats      int     `json:"repeats"`
+	BaseModel    string  `json:"base_model"`
+	Blocks       int     `json:"blocks"`                  // 学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）
+	TargetBlocks int     `json:"target_blocks,omitempty"` // 利用予定の生成モデルに合わせて自動決定した LoRA 出力の目標ブロック数
+	Backend      string  `json:"backend,omitempty"`       // local / colab
+	ModelPreset  string  `json:"model_preset,omitempty"`  // 選択した学習モデルプリセット ID
+	ModelArch    string  `json:"model_arch,omitempty"`    // anima / flux / sdxl / qwen_image
+	ColabGPU     string  `json:"colab_gpu,omitempty"`     // T4 / L4 / A100 / H100 / CPU
+	ColabShape   string  `json:"colab_shape,omitempty"`   // SHAPE_STANDARD / SHAPE_HIGHMEM
 }
 
 type Features struct {
@@ -89,28 +95,31 @@ type Project struct {
 	Style    string   `json:"style"`
 	Negative string   `json:"negative"` // マスター由来のネガティブ
 	// 髪色（インナーカラー判定の基準）と瞳の色相(度)
-	HairHue            string        `json:"hair_color"` // black / brown ... （判定は明るさ中心）
-	EyeHue             float64       `json:"eye_hue"`    // 0〜360
-	Rules              []Rule        `json:"rules"`
-	Outfits            []Outfit      `json:"outfits"`
-	Gen                GenSettings   `json:"gen"`
-	Train              TrainSettings `json:"train"`
-	Nodes              NodeMap       `json:"nodes"`
-	Target             int           `json:"target"`         // 規定枚数
-	MaxOutfitPct       int           `json:"max_outfit_pct"` // 1つの衣装の上限（%）
-	BaseLora           string        `json:"base_lora"`      // 既存の土台 LoRA（空なら1段階目で作る）
-	Master             string        `json:"master"`         // master\ 内のファイル名
-	ComfyURL           string        `json:"comfy_url"`
-	ComfyDir           string        `json:"comfy_dir"`
-	AiToolkit          string        `json:"ai_toolkit"`
-	TaggerThreshold    float64       `json:"tagger_threshold"`
-	TaggerGPU          bool          `json:"tagger_gpu"`
-	Thresholds         Thresholds    `json:"thresholds"`
-	MasterGen          MasterGen     `json:"master_gen"`
-	TriggerRegister    string        `json:"trigger_register"`     // LoraManager に登録する語: trigger（トリガーのみ）/ with_fixed（トリガー＋髪色・瞳を、1 つの項目で）
-	AllowBlockMismatch bool          `json:"allow_block_mismatch"` // 対応づけのノードを使うため、ブロック数の警告を出さない
-	CharPrompt         string        `json:"char_prompt"`          // キャラクターのプロンプト（まとめて入力）
-	CharPromptSplit    string        `json:"char_prompt_split"`    // 最後にグループへ振り分けた時点の内容
+	HairHue               string        `json:"hair_color"` // black / brown ... （判定は明るさ中心）
+	EyeHue                float64       `json:"eye_hue"`    // 0〜360
+	Rules                 []Rule        `json:"rules"`
+	Outfits               []Outfit      `json:"outfits"`
+	Gen                   GenSettings   `json:"gen"`
+	Train                 TrainSettings `json:"train"`
+	Nodes                 NodeMap       `json:"nodes"`
+	Target                int           `json:"target"`         // 最低枚数
+	MaxOutfitPct          int           `json:"max_outfit_pct"` // 1つの衣装の上限（%）
+	BaseLora              string        `json:"base_lora"`      // 既存の土台 LoRA（空なら1段階目で作る）
+	Master                string        `json:"master"`         // master\ 内のファイル名
+	ComfyURL              string        `json:"comfy_url"`
+	ComfyDir              string        `json:"comfy_dir"`
+	AiToolkit             string        `json:"ai_toolkit"`
+	TaggerThreshold       float64       `json:"tagger_threshold"`
+	TaggerGPU             bool          `json:"tagger_gpu"`
+	Thresholds            Thresholds    `json:"thresholds"`
+	MasterGen             MasterGen     `json:"master_gen"`
+	TriggerRegister       string        `json:"trigger_register"`                   // LoraManager に登録する語: trigger（トリガーのみ）/ with_fixed（トリガー＋髪色・瞳を、1 つの項目で）
+	AllowBlockMismatch    bool          `json:"allow_block_mismatch"`               // 対応づけのノードを使うため、ブロック数の警告を出さない
+	DisableAutoBlockMatch bool          `json:"disable_auto_block_match,omitempty"` // ブロック数が一致するチェックポイントの自動選択を無効にする（既定 false = 自動選択 ON）
+	TargetGenCheckpoint   string        `json:"target_gen_checkpoint,omitempty"`    // 利用予定の生成モデル（チェックポイント相対パス）
+	TargetGenBlocks       int           `json:"target_gen_blocks,omitempty"`        // 利用予定の生成モデルから読み取った構造ブロック数
+	CharPrompt            string        `json:"char_prompt"`                        // キャラクターのプロンプト（まとめて入力）
+	CharPromptSplit       string        `json:"char_prompt_split"`                  // 最後にグループへ振り分けた時点の内容
 }
 
 // 実績のあるしきい値（設計書 5.1）
@@ -150,7 +159,11 @@ func NewProject(name, trigger string) *Project {
 			Backgrounds:  []string{"simple white background", "simple pale pink background", "simple light blue background", "simple beige background", "simple cream background", "simple grey background", "simple light purple background"},
 			Poses:        []string{"standing, smiling", "standing, hand on hip, smiling", "sitting, smiling", "upper body, smiling, looking at viewer", "standing, hands together, smiling", "leaning forward, smiling"},
 		},
-		Train: TrainSettings{Stage1Steps: 1000, Stage2Steps: 2500, SaveEvery: 1000, LR: 2e-4, Rank: 16, Alpha: 8, Resolution: []int{896, 1024}, Repeats: 10, BaseModel: "circlestone-labs/Anima-Base-v1.0-Diffusers"},
+		Train: TrainSettings{
+			Stage1Steps: 1000, Stage2Steps: 2500, SaveEvery: 1000, LR: 2e-4, Rank: 16, Alpha: 8,
+			Resolution: []int{896, 1024}, Repeats: 10, BaseModel: "circlestone-labs/Anima-Base-v1.0-Diffusers",
+			Backend: "local", ModelPreset: "anima_base", ModelArch: "anima", ColabGPU: "L4", ColabShape: "SHAPE_STANDARD",
+		},
 	}
 	return p
 }
@@ -360,6 +373,21 @@ func OpenWorkspace(dir string) (*Workspace, error) {
 	}
 	if w.P.Train.Stage1Steps <= 0 {
 		w.P.Train = def.Train
+	}
+	if w.P.Train.Backend == "" {
+		w.P.Train.Backend = def.Train.Backend
+	}
+	if w.P.Train.ModelArch == "" {
+		w.P.Train.ModelArch = def.Train.ModelArch
+	}
+	if w.P.Train.ModelPreset == "" {
+		w.P.Train.ModelPreset = MatchTrainModelPreset(w.P.Train.BaseModel, w.P.Train.ModelArch)
+	}
+	if w.P.Train.ColabGPU == "" {
+		w.P.Train.ColabGPU = def.Train.ColabGPU
+	}
+	if w.P.Train.ColabShape == "" {
+		w.P.Train.ColabShape = def.Train.ColabShape
 	}
 	w.P.Sanitize()
 	return w, w.Ensure()

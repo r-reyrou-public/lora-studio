@@ -162,3 +162,139 @@ func TestCheckpointComparesAgainstLoraBase(t *testing.T) {
 		t.Errorf("分からない土台は 0 のはず: %d", p.TrainBlocks())
 	}
 }
+
+func TestAutoSelectCompatibleCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "models", "checkpoints", "Anima"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "models", "checkpoints", "Other"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "models", "loras", "Anima"), 0o755)
+
+	writeCkpt := func(sub, name string, blocks int) string {
+		b, _ := os.ReadFile(writeFakeSafetensors(t, blocks))
+		rel := filepath.Join(sub, name)
+		os.WriteFile(filepath.Join(dir, "models", "checkpoints", rel), b, 0o644)
+		return rel
+	}
+	c40 := writeCkpt("Anima", "anima_extended_40.safetensors", 40)
+	c28Other := writeCkpt("Other", "other_28.safetensors", 28)
+	c28Plain := writeCkpt("Anima", "anima_plain_28.safetensors", 28)
+	c28Base := writeCkpt("Anima", "anima_base_28.safetensors", 28)
+	_ = c28Other
+	_ = c28Plain
+
+	w := newTestWS(t)
+	w.P.ComfyDir = dir
+	w.P.Gen.Checkpoint = c40
+
+	// 1. 40 ブロック選択中＋学習土台 28 ブロック → 同フォルダ内の base 付き 28 ブロックを自動選択し、警告が解消する
+	picked, b, changed := w.P.AutoSelectCompatibleCheckpoint(nil)
+	if !changed || b != 28 || picked != c28Base {
+		t.Fatalf("28 ブロック自動選択の結果が違う: picked=%q blocks=%d changed=%v (want %q)", picked, b, changed, c28Base)
+	}
+	if w.P.Gen.Checkpoint != c28Base {
+		t.Errorf("Gen.Checkpoint が更新されていない: %q", w.P.Gen.Checkpoint)
+	}
+	if blocks, msg, good := w.CheckpointStatus(); blocks != 28 || !good {
+		t.Errorf("自動選択後も警告のまま: blocks=%d good=%v msg=%q", blocks, good, msg)
+	}
+
+	// 2. すでに 28 ブロックで一致していれば変更しない
+	if _, _, ch := w.P.AutoSelectCompatibleCheckpoint(nil); ch {
+		t.Errorf("一致済みなのに変更された")
+	}
+
+	// 3. DisableAutoBlockMatch / AllowBlockMismatch が有効なら変更しない
+	w.P.Gen.Checkpoint = c40
+	w.P.DisableAutoBlockMatch = true
+	if _, _, ch := w.P.AutoSelectCompatibleCheckpoint(nil); ch || w.P.Gen.Checkpoint != c40 {
+		t.Errorf("DisableAutoBlockMatch=true なのに自動変更された")
+	}
+	w.P.DisableAutoBlockMatch = false
+	w.P.AllowBlockMismatch = true
+	if _, _, ch := w.P.AutoSelectCompatibleCheckpoint(nil); ch || w.P.Gen.Checkpoint != c40 {
+		t.Errorf("AllowBlockMismatch=true なのに自動変更された")
+	}
+	w.P.AllowBlockMismatch = false
+
+	// 4. 学習土台を 40 ブロックにした場合は 40 ブロックを自動選択する
+	w.P.Gen.Checkpoint = c28Base
+	w.P.Train.Blocks = 40
+	if picked, b, ch := w.P.AutoSelectCompatibleCheckpoint(nil); !ch || b != 40 || picked != c40 {
+		t.Errorf("40 ブロック学習時の自動選択に失敗: picked=%q b=%d ch=%v", picked, b, ch)
+	}
+
+	// 5. 一致するブロック数（52）のファイルが存在しないときは既存選択を維持する
+	w.P.Train.Blocks = 52
+	if _, _, ch := w.P.AutoSelectCompatibleCheckpoint(nil); ch || w.P.Gen.Checkpoint != c40 {
+		t.Errorf("一致候補が無いのにチェックポイントが変わった: %q", w.P.Gen.Checkpoint)
+	}
+
+	// 6. 検証用自動選択: 40 ブロック LoRA に対し 28 ブロック指定なら 40 ブロックを自動選択する
+	w.P.Train.Blocks = 28
+	w.P.Gen.Checkpoint = c28Base
+	l40, _ := os.ReadFile(writeFakeLoRA(t, 40))
+	os.WriteFile(filepath.Join(dir, "models", "loras", "Anima", "char40.safetensors"), l40, 0o644)
+	if picked, b, ch := w.P.AutoSelectVerifyCheckpoint(c28Base, "Anima/char40", nil); !ch || b != 40 || picked != c40 {
+		t.Errorf("検証用の 40 ブロック自動選択に失敗: picked=%q b=%d ch=%v", picked, b, ch)
+	}
+}
+
+func TestSelectTargetGenModel(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "models", "checkpoints", "Anima"), 0o755)
+
+	writeCkpt := func(name string, blocks int) string {
+		b, _ := os.ReadFile(writeFakeSafetensors(t, blocks))
+		rel := filepath.Join("Anima", name)
+		os.WriteFile(filepath.Join(dir, "models", "checkpoints", rel), b, 0o644)
+		return rel
+	}
+	c28 := writeCkpt("anima_base_28.safetensors", 28)
+	c40 := writeCkpt("anima_deltamix_40.safetensors", 40)
+	c52 := writeCkpt("anima_ext_52.safetensors", 52)
+
+	w := newTestWS(t)
+	w.P.ComfyDir = dir
+
+	// 1. 40 ブロックモデルを利用予定の生成モデルに選択 → 構造ブロック数 40 を読み取り、28 学習→40 自動変換の計画に決まる
+	b, pl := w.P.SelectTargetGenModel(c40)
+	if b != 40 || w.P.TargetGenBlocks != 40 || w.P.Train.TargetBlocks != 40 {
+		t.Fatalf("40 ブロック選択の反映が違う: b=%d targetGen=%d trainTarget=%d", b, w.P.TargetGenBlocks, w.P.Train.TargetBlocks)
+	}
+	if w.P.TargetGenCheckpoint != c40 || w.P.Gen.Checkpoint != c40 {
+		t.Errorf("チェックポイント名が同期されていない: target=%q gen=%q", w.P.TargetGenCheckpoint, w.P.Gen.Checkpoint)
+	}
+	if !pl.Possible || !pl.NeedRemap || pl.Base != 28 || pl.Target != 40 {
+		t.Errorf("40 ブロック選択時の BlockPlan が違う: %+v", pl)
+	}
+	// StatusOf も警告ではなく OK になる
+	if sb, _, lv := w.P.StatusOf(c40); sb != 40 || lv != ckOK {
+		t.Errorf("利用予定モデル選択済みなのに StatusOf が OK にならない: sb=%d lv=%v", sb, lv)
+	}
+	// AutoSelectCompatibleCheckpoint が利用予定モデルを勝手に上書きしない
+	if _, _, ch := w.P.AutoSelectCompatibleCheckpoint(nil); ch || w.P.Gen.Checkpoint != c40 {
+		t.Errorf("明示選択した利用予定モデルが勝手に書き換えられた: ch=%v ckpt=%q", ch, w.P.Gen.Checkpoint)
+	}
+
+	// 2. 52 ブロックモデルに切り替え → 目標 52 ブロックへ自動更新
+	b52, pl52 := w.P.SelectTargetGenModel(c52)
+	if b52 != 52 || w.P.Train.TargetBlocks != 52 || !pl52.NeedRemap || !pl52.Possible || pl52.Target != 52 {
+		t.Errorf("52 ブロック切替が違う: b=%d pl=%+v", b52, pl52)
+	}
+
+	// 3. 28 ブロックモデルに切り替え → 28 ブロック一致・変換不要に自動更新
+	b28, pl28 := w.P.SelectTargetGenModel(c28)
+	if b28 != 28 || w.P.Train.TargetBlocks != 28 || w.P.Train.Blocks != 28 || pl28.NeedRemap || !pl28.Possible {
+		t.Errorf("28 ブロック切替が違う: b=%d trainB=%d pl=%+v", b28, w.P.Train.Blocks, pl28)
+	}
+
+	// 4. ローカル 40 ブロック Diffusers ベースモデルがある場合は Train.Blocks も 40 に直接設定される
+	local40 := filepath.Join(t.TempDir(), "anima40_base")
+	os.MkdirAll(filepath.Join(local40, "transformer"), 0o755)
+	os.WriteFile(filepath.Join(local40, "transformer", "config.json"), []byte(`{"num_layers": 40}`), 0o644)
+	w.P.Train.BaseModel = local40
+	b40Local, pl40Local := w.P.SelectTargetGenModel(c40)
+	if b40Local != 40 || w.P.Train.Blocks != 40 || pl40Local.NeedRemap || !pl40Local.Possible {
+		t.Errorf("ローカル 40 ブロック土台での直接設定が違う: b=%d trainB=%d pl=%+v", b40Local, w.P.Train.Blocks, pl40Local)
+	}
+}

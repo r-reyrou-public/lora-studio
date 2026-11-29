@@ -23,7 +23,7 @@ var defaultRoot = func() string {
 	return filepath.Join(h, "LoRAStudio", "projects")
 }()
 
-var pageNames = []string{"ホーム", "環境チェック", "マスター・特徴", "除外ルール", "衣装・生成設定", "生成と判定", "目視選別", "学習", "完了", "設定"}
+var pageNames = []string{"ホーム", "環境チェック", "マスター・特徴", "除外ルール", "衣装・生成設定", "生成と判定", "目視選別", "学習", "Colab・ログ", "完了", "設定"}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-install-tagger" {
@@ -51,6 +51,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "-selftest" {
 		os.Exit(selfTest(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "-colab-list" {
+		os.Exit(colabCLI(os.Args[2:], false))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "-colab-stop" {
+		os.Exit(colabCLI(os.Args[2:], true))
+	}
 	go func() {
 		set := LoadSettings()
 		SetLang(set.Lang)
@@ -71,6 +77,7 @@ func main() {
 		}
 		a := &App{win: w, th: newTheme(), root: set.Root, tagger: NewTaggerEnv(), set: set,
 			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}, mTask: &Task{}, vTask: &Task{}}
+		a.colab = NewColabManager(&a.set, a.invalidate)
 		a.list.Axis = layout.Vertical
 		a.applyAppearance()
 		if v := os.Getenv("LORASTUDIO_PROJECT"); v != "" { // 試験用: 設定に関係なく、指定のプロジェクトを開く
@@ -119,6 +126,9 @@ func (a *App) saveSettings() {
 		a.set.ComfyURL, a.set.ComfyDir, a.set.AiToolkit = p.ComfyURL, p.ComfyDir, p.AiToolkit
 	} else if a.ws != nil {
 		a.set.ComfyURL, a.set.ComfyDir, a.set.AiToolkit = a.ws.P.ComfyURL, a.ws.P.ComfyDir, a.ws.P.AiToolkit
+	}
+	if a.colab != nil {
+		a.colab.Auth.SetMode(a.set.ColabAuthMode)
 	}
 	if err := a.set.Save(); err != nil {
 		a.setStatus("エラー: %v", err)
@@ -290,6 +300,15 @@ func (a *App) alwaysInfo(gtx C) D {
 		if rev > 0 {
 			kids = append(kids, layout.Rigid(a.colored(Tf("要確認 %d 枚", rev), colWarn)))
 		}
+		trainDst, trainCol := a.trainBackendInfo(a.ws.P)
+		tagMode := "CPU"
+		if a.ws.P.TaggerGPU {
+			tagMode = "GPU"
+		}
+		kids = append(kids,
+			layout.Rigid(a.colored(Tf("学習先: %s", trainDst), trainCol)),
+			layout.Rigid(a.colored(Tf("タグ付け: ローカル (%s)", tagMode), colGray)),
+		)
 		c := NewComfy(a.ws.P.ComfyURL)
 		_ = c
 	}
@@ -300,6 +319,52 @@ func (a *App) alwaysInfo(gtx C) D {
 		kids = append(kids, layout.Rigid(a.colored("ComfyUI: 接続中", colOK)))
 	} else {
 		kids = append(kids, layout.Rigid(a.colored("ComfyUI: 未接続", colErr)))
+	}
+	if a.colab != nil {
+		snap := a.colab.Snapshot()
+		switch {
+		case snap.UnverifiedAlert:
+			kids = append(kids, layout.Rigid(a.colored("Colab: 未終了の恐れあり", colErr)))
+		case snap.Terminating:
+			kids = append(kids, layout.Rigid(a.colored("Colab: 3重終了中", colWarn)))
+		case snap.Running:
+			kids = append(kids, layout.Rigid(a.colored(Tf("Colab: 稼働中 (%s)", snap.GPU), colAccent)))
+		case snap.LastTerm != nil && snap.LastTerm.AllOK:
+			kids = append(kids, layout.Rigid(a.colored("Colab: 3重終了OK", colOK)))
+		}
+	}
+	if active := a.activeTasks(); len(active) > 0 {
+		anyPaused := false
+		names := make([]string, 0, len(active))
+		for _, t := range active {
+			n, d, tot, _, _, _, _ := t.Snap()
+			if t.Paused() {
+				anyPaused = true
+			}
+			if tot > 0 {
+				names = append(names, Tf("%s (%d/%d)", n, d, tot))
+			} else if n != "" {
+				names = append(names, n)
+			}
+		}
+		statusLabel := Tf("作業中: %s", strings.Join(names, ", "))
+		statusCol := colAccent
+		if anyPaused {
+			statusLabel = Tf("【一時停止中】%s", strings.Join(names, ", "))
+			statusCol = colWarn
+		}
+		kids = append(kids,
+			layout.Rigid(vgap(6)),
+			layout.Rigid(a.colored(statusLabel, statusCol)),
+			layout.Rigid(vgap(4)),
+			layout.Rigid(func(gtx C) D {
+				gtx.Constraints.Min.X = gtx.Constraints.Max.X
+				if anyPaused {
+					return a.btnColorW("sb.pause", "作業を再開", colOK, func() { a.togglePauseTasks(active) })(gtx)
+				}
+				return a.btnColorW("sb.pause", "作業を一時停止", colWarn, func() { a.togglePauseTasks(active) })(gtx)
+			}),
+		)
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
@@ -404,8 +469,10 @@ func (a *App) content(gtx C) D {
 		case 7:
 			items = a.pageTrain(gtx)
 		case 8:
-			items = a.pageDone(gtx)
+			items = a.pageColab(gtx)
 		case 9:
+			items = a.pageDone(gtx)
+		case 10:
 			items = a.pageSettings(gtx)
 		}
 		return material.List(a.th, &a.list).Layout(gtx, len(items), func(gtx C, i int) D { return items[i](gtx) })

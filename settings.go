@@ -18,18 +18,22 @@ type WinPlace struct {
 
 // ツール全体の設定（プロジェクトの設定とは別。%APPDATA%\LoRAStudio\settings.json）
 type Settings struct {
-	Lang        string   `json:"lang"`
-	Theme       string   `json:"theme"` // system / light / dark
-	TextSize    float32  `json:"text_size"`
-	Root        string   `json:"root"`
-	LastProject string   `json:"last_project"`
-	OpenLast    bool     `json:"open_last"`
-	RememberWin bool     `json:"remember_window"`
-	ComfyURL    string   `json:"comfy_url"`
-	ComfyDir    string   `json:"comfy_dir"`
-	AiToolkit   string   `json:"ai_toolkit"`
-	AllowNodes  string   `json:"allow_node_classes"` // 利用者が、自分の責任で許可する ComfyUI のノードの種類（カンマ区切り）
-	Win         WinPlace `json:"window"`
+	Lang              string   `json:"lang"`
+	Theme             string   `json:"theme"` // system / light / dark
+	TextSize          float32  `json:"text_size"`
+	Root              string   `json:"root"`
+	LastProject       string   `json:"last_project"`
+	OpenLast          bool     `json:"open_last"`
+	RememberWin       bool     `json:"remember_window"`
+	ComfyURL          string   `json:"comfy_url"`
+	ComfyDir          string   `json:"comfy_dir"`
+	AiToolkit         string   `json:"ai_toolkit"`
+	AllowNodes        string   `json:"allow_node_classes"` // 利用者が、自分の責任で許可する ComfyUI のノードの種類（カンマ区切り）
+	ColabAuthMode     string   `json:"colab_auth_mode"`    // oauth / adc
+	ColabProjectID    string   `json:"colab_project_id"`   // x-goog-user-project 用（非機密）
+	ColabDefaultGPU   string   `json:"colab_default_gpu"`  // T4 / L4 / A100 / H100 / CPU
+	ColabDefaultShape string   `json:"colab_default_shape"`
+	Win               WinPlace `json:"window"`
 }
 
 func settingsPath() string {
@@ -46,7 +50,13 @@ type PathDefaults struct{ ComfyURL, ComfyDir, AiToolkit string }
 var pathDefaults = PathDefaults{ComfyURL: "http://127.0.0.1:8188"}
 
 func DefaultSettings() Settings {
-	return Settings{Lang: "ja", Theme: "system", TextSize: 14, Root: defaultRoot, OpenLast: true, RememberWin: true, ComfyURL: pathDefaults.ComfyURL}
+	return Settings{
+		Lang: "ja", Theme: "system", TextSize: 14, Root: defaultRoot, OpenLast: true, RememberWin: true,
+		ComfyURL:          pathDefaults.ComfyURL,
+		ColabAuthMode:     "oauth",
+		ColabDefaultGPU:   "L4",
+		ColabDefaultShape: "SHAPE_STANDARD",
+	}
 }
 
 // ---------- 表示モード（ライト／ダーク） ----------

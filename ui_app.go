@@ -47,8 +47,9 @@ var (
 var stageNames = []string{"マスター", "土台の生成", "土台の学習", "衣装の生成", "自動除外", "目視選別", "本学習", "完了"}
 
 type App struct {
-	win *app.Window
-	th  *material.Theme
+	win       *app.Window
+	masterTab string // マスター・特徴の画面の内側のタブ（"" / "master": マスター、"gen": マスター生成）
+	th        *material.Theme
 
 	mu     sync.Mutex
 	root   string
@@ -59,7 +60,7 @@ type App struct {
 	checks   []CheckItem
 	checking bool
 
-	navBtns [10]widget.Clickable
+	navBtns [11]widget.Clickable
 	list    widget.List
 	editors map[string]*widget.Editor
 	clicks  map[string]*widget.Clickable
@@ -68,6 +69,10 @@ type App struct {
 
 	genTask, anaTask, instTask, s1Task, mTask *Task
 	ckpts                                     []string
+	localCkpts                                []string
+	localCkptsDir                             string
+	localCkptsAt                              time.Time
+	ckptFilter                                string
 
 	images  map[string]*imgEntry
 	status  string
@@ -77,6 +82,8 @@ type App struct {
 	home    homeState
 	train   trainState
 	rulesUI rulesState
+	colab   *ColabManager
+	colabUI colabUIState
 
 	set          Settings
 	picked       map[string]string
@@ -86,6 +93,8 @@ type App struct {
 	pickBusy     bool
 	deployBusy   atomic.Bool
 	baseBusy     atomic.Bool
+	trBusy       atomic.Bool
+	trApply      func()
 	editorsReset atomic.Bool
 	vTask        *Task
 	verifyLoras  string
@@ -288,6 +297,19 @@ func (a *App) btn(gtx C, key, text string) (D, bool) {
 		pressed = true
 	}
 	return material.Button(a.th, c, T(text)).Layout(gtx), pressed
+}
+
+// 色付きボタン（一時停止・再開・停止など、状態を強調したい操作用）
+func (a *App) btnColorW(key, text string, bg color.NRGBA, onClick func()) layout.Widget {
+	return func(gtx C) D {
+		c := a.click(key)
+		for c.Clicked(gtx) {
+			onClick()
+		}
+		b := material.Button(a.th, c, T(text))
+		b.Background = bg
+		return b.Layout(gtx)
+	}
 }
 
 func vgap(dp float32) layout.Widget {

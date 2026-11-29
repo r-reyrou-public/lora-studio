@@ -18,24 +18,33 @@ import (
 // ---------- 長い処理の進捗（画面が読む） ----------
 
 type Task struct {
-	mu      sync.Mutex
-	Name    string
-	Done    int
-	Total   int
-	Msg     string
-	Err     string
-	Running bool
-	cancel  bool
-	Started time.Time
-	Thumbs  []string // 直近の画像
+	mu          sync.Mutex
+	Name        string
+	Done        int
+	Total       int
+	Msg         string
+	Err         string
+	Running     bool
+	cancel      bool
+	paused      bool
+	pauseAt     time.Time
+	pausedTotal time.Duration
+	pauseFile   string
+	Started     time.Time
+	Thumbs      []string // 直近の画像
 }
 
 func (t *Task) Start(name string, total int) {
 	t.mu.Lock()
+	oldPF := t.pauseFile
 	t.Name, t.Total, t.Done, t.Msg, t.Err, t.Running, t.cancel = name, total, 0, "", "", true, false
+	t.paused, t.pauseAt, t.pausedTotal, t.pauseFile = false, time.Time{}, 0, ""
 	t.Started = time.Now()
 	t.Thumbs = nil
 	t.mu.Unlock()
+	if oldPF != "" {
+		_ = os.Remove(oldPF)
+	}
 }
 func (t *Task) Set(done, total int, msg string) {
 	t.mu.Lock()
@@ -44,19 +53,176 @@ func (t *Task) Set(done, total int, msg string) {
 }
 func (t *Task) Finish(err error) {
 	t.mu.Lock()
+	pf := t.pauseFile
 	t.Running = false
+	t.paused = false
+	t.pauseAt = time.Time{}
+	t.pauseFile = ""
 	if err != nil {
 		t.Err = err.Error()
 	}
 	t.mu.Unlock()
+	if pf != "" {
+		_ = os.Remove(pf)
+	}
 }
-func (t *Task) Cancelled() bool { t.mu.Lock(); defer t.mu.Unlock(); return t.cancel }
-func (t *Task) Cancel()         { t.mu.Lock(); t.cancel = true; t.mu.Unlock() }
+func (t *Task) Cancelled() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cancel
+}
+func (t *Task) Cancel() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.cancel = true
+	t.paused = false
+	t.pauseAt = time.Time{}
+	pf := t.pauseFile
+	t.mu.Unlock()
+	if pf != "" {
+		_ = os.Remove(pf)
+	}
+}
+func (t *Task) Paused() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.Running && t.paused && !t.cancel
+}
+func (t *Task) Pause() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if !t.Running || t.cancel || t.paused {
+		p := t.Running && t.paused && !t.cancel
+		t.mu.Unlock()
+		return p
+	}
+	t.paused = true
+	t.pauseAt = time.Now()
+	pf := t.pauseFile
+	t.mu.Unlock()
+	if pf != "" {
+		_ = os.WriteFile(pf, []byte("1"), 0o644)
+	}
+	return true
+}
+func (t *Task) Resume() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	if !t.paused {
+		t.mu.Unlock()
+		return false
+	}
+	if !t.pauseAt.IsZero() {
+		t.pausedTotal += time.Since(t.pauseAt)
+	}
+	t.paused = false
+	t.pauseAt = time.Time{}
+	pf := t.pauseFile
+	t.mu.Unlock()
+	if pf != "" {
+		_ = os.Remove(pf)
+	}
+	return true
+}
+func (t *Task) TogglePause() (nowPaused bool) {
+	if t == nil {
+		return false
+	}
+	if t.Paused() {
+		t.Resume()
+		return false
+	}
+	return t.Pause()
+}
+func (t *Task) SetPauseFile(path string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.pauseFile = path
+	isPaused := t.Running && t.paused && !t.cancel
+	t.mu.Unlock()
+	if path != "" {
+		if isPaused {
+			_ = os.WriteFile(path, []byte("1"), 0o644)
+		} else {
+			_ = os.Remove(path)
+		}
+	}
+}
+func (t *Task) ClearPauseFile() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	pf := t.pauseFile
+	t.pauseFile = ""
+	t.mu.Unlock()
+	if pf != "" {
+		_ = os.Remove(pf)
+	}
+}
+func (t *Task) WaitIfPaused() (cancelled bool) {
+	if t == nil {
+		return false
+	}
+	notified := false
+	for {
+		t.mu.Lock()
+		if t.cancel {
+			t.mu.Unlock()
+			return true
+		}
+		if !t.paused {
+			t.mu.Unlock()
+			return false
+		}
+		if !notified {
+			t.Msg = T("一時停止中（再開待ち）")
+			notified = true
+		}
+		t.mu.Unlock()
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+func (t *Task) activeElapsedLocked() time.Duration {
+	if t.Started.IsZero() {
+		return 0
+	}
+	el := time.Since(t.Started) - t.pausedTotal
+	if t.paused && !t.pauseAt.IsZero() {
+		el -= time.Since(t.pauseAt)
+	}
+	if el < 0 {
+		return 0
+	}
+	return el
+}
+func (t *Task) ActiveElapsed() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.activeElapsedLocked()
+}
 func (t *Task) Snap() (name string, done, total int, msg, errs string, running bool, eta time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.Done > 0 && t.Total > t.Done {
-		per := time.Since(t.Started) / time.Duration(t.Done)
+		per := t.activeElapsedLocked() / time.Duration(t.Done)
 		eta = per * time.Duration(t.Total-t.Done)
 	}
 	return t.Name, t.Done, t.Total, t.Msg, t.Err, t.Running, eta
@@ -256,12 +422,6 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 		return Te("有効な衣装プロンプトがありません")
 	}
 	outDir := w.path("stage2", "generated")
-	type job struct {
-		id   string
-		base string
-		o    string
-	}
-	var jobs []job
 	rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
 	names := make([]string, 0, len(plan))
 	for k := range plan {
@@ -308,60 +468,54 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 		}
 		w.mu.Unlock()
 	}()
+	done := 0
 	for _, g := range all {
-		if t.Cancelled() {
+		if t.WaitIfPaused() {
 			break
 		}
+		base := Tf("s%d_%s_%d.png", stage, slug(g.Outfit), g.Seed)
+		t.Set(done, len(all), Tf("生成中 %d / %d", done+1, len(all)))
 		id, err := c.Submit(BuildPrompt(master, w.P, g))
 		if err != nil {
 			return Te("投入に失敗: %w", err)
 		}
-		jobs = append(jobs, job{id, Tf("s%d_%s_%d.png", stage, slug(g.Outfit), g.Seed), g.Outfit})
 		w.mu.Lock()
-		w.S.Images[jobs[len(jobs)-1].base] = &ImgState{File: jobs[len(jobs)-1].base, Outfit: g.Outfit, Status: "queued", Stage: stage, Seed: g.Seed, HairStyle: g.HairStyle}
+		w.S.Images[base] = &ImgState{File: base, Outfit: g.Outfit, Status: "queued", Stage: stage, Seed: g.Seed, HairStyle: g.HairStyle}
 		w.mu.Unlock()
-	}
-	done := 0
-	pending := append([]job(nil), jobs...)
-	sw := &stallWatch{}
-	for len(pending) > 0 {
-		if t.Cancelled() {
-			break
-		}
-		time.Sleep(2 * time.Second)
-		var rest []job
-		for _, j := range pending {
-			ok, imgs, err := c.History(j.id)
+		sw := &stallWatch{}
+		for !t.Cancelled() {
+			time.Sleep(2 * time.Second)
+			ok, imgs, err := c.History(id)
 			if err != nil {
 				w.mu.Lock()
-				delete(w.S.Images, j.base)
+				delete(w.S.Images, base)
 				w.mu.Unlock()
 				w.Logf("生成エラー: %s", err)
 				done++
-				continue
+				t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
+				break
 			}
 			if !ok || len(imgs) == 0 {
-				rest = append(rest, j)
+				if sw.check(c, 1) {
+					return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", len(all)-done)
+				}
 				continue
 			}
-			dst := filepath.Join(outDir, j.base)
+			dst := filepath.Join(outDir, base)
 			if err := c.Download(imgs[0], dst); err != nil {
 				return err
 			}
 			w.mu.Lock()
-			if im := w.S.Images[j.base]; im != nil {
+			if im := w.S.Images[base]; im != nil {
 				im.Status = "new"
-				im.Rel = filepath.ToSlash(filepath.Join("stage2", "generated", j.base))
+				im.Rel = filepath.ToSlash(filepath.Join("stage2", "generated", base))
 			}
 			w.mu.Unlock()
 			t.AddThumb(dst)
 			done++
+			t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
+			break
 		}
-		pending = rest
-		if len(rest) > 0 && sw.check(c, len(rest)) {
-			return Te("ComfyUI のキューが空になりましたが、%d 件の結果が届いていません（ComfyUI を再起動した、または取り消した可能性があります）", len(rest))
-		}
-		t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
 	}
 	_ = w.Save()
 	return nil
@@ -392,11 +546,17 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 		paths[i] = w.ImgPath(im)
 	}
 	t.Set(0, len(todo), "タグ付け中")
-	res, err := tg.Tag(paths, w.P.TaggerGPU, func(d, n int) { t.Set(d, n, Tf("タグ付け中 %d / %d", d, n)) })
+	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, func(d, n int) { t.Set(d, n, Tf("タグ付け中 %d / %d", d, n)) })
 	if err != nil {
 		return err
 	}
+	if t.Cancelled() || res == nil {
+		return nil
+	}
 	for i, im := range todo {
+		if t.WaitIfPaused() {
+			break
+		}
 		tags := res[paths[i]]
 		m, merr := Analyze(paths[i], w.P, tags)
 		if merr != nil {
@@ -618,15 +778,43 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(py, "-X", "utf8", filepath.Join(toolDir(), "helpers", "generate_lora_dataset.py"),
+	if t.WaitIfPaused() {
+		return nil
+	}
+	pauseFile := w.path("stage1", "pause.flag")
+	_ = os.MkdirAll(filepath.Dir(pauseFile), 0o755)
+	t.SetPauseFile(pauseFile)
+	defer t.ClearPauseFile()
+	s1Args := []string{"-X", "utf8", filepath.Join(toolDir(), "helpers", "generate_lora_dataset.py"),
 		"--image", w.path("master", w.P.Master), "--model", "anima", "--presets", presets, "--url", w.P.ComfyURL,
-		"--repeats", "10", "--output-dir", w.path("stage1", "gen"))
+		"--repeats", "10", "--output-dir", w.path("stage1", "gen"), "--pause-file", pauseFile}
+	if ck := w.P.EffectiveTargetCheckpoint(); ck != "" {
+		s1Args = append(s1Args, "--ckpt", ck)
+	}
+	cmd := exec.Command(py, s1Args...)
 	hideWindow(cmd)
 	so, _ := cmd.StdoutPipe()
 	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	doneWatch := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(200 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-doneWatch:
+				return
+			case <-tk.C:
+				if t.Cancelled() {
+					_ = cmd.Process.Kill()
+					return
+				}
+			}
+		}
+	}()
+	s1ProgRe := regexp.MustCompile(`^\[(\d+)/(\d+)\]`)
 	buf := make([]byte, 4096)
 	var acc string
 	for {
@@ -638,7 +826,16 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 			for _, l := range lines[:len(lines)-1] {
 				if l = strings.TrimSpace(l); l != "" {
 					w.Logf("土台: %s", l)
-					t.Set(t.Done, t.Total, l)
+					done, total := t.Done, t.Total
+					if m := s1ProgRe.FindStringSubmatch(l); len(m) == 3 {
+						done = atoiDef(m[1], done)
+						total = atoiDef(m[2], total)
+					}
+					if strings.HasPrefix(l, "PAUSED") {
+						t.Set(done, total, T("一時停止中（再開待ち）"))
+					} else {
+						t.Set(done, total, l)
+					}
 				}
 			}
 		}
@@ -646,12 +843,18 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 			break
 		}
 		if t.Cancelled() {
-			cmd.Process.Kill()
+			_ = cmd.Process.Kill()
 			break
 		}
 	}
-	if err := cmd.Wait(); err != nil && !t.Cancelled() {
-		return Te("土台の生成が失敗: %w", err)
+	waitErr := cmd.Wait()
+	close(doneWatch)
+	if waitErr != nil && !t.Cancelled() {
+		return Te("土台の生成が失敗: %w", waitErr)
+	}
+	if t.Cancelled() {
+		_ = w.ImportStage1()
+		return nil
 	}
 	return w.ImportStage1()
 }

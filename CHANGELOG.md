@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### New / 新機能
+- **Google Colab training / Colab での学習**: run stage 1/2 training on a Colab runtime (GPU selection, OAuth sign-in, job status/log viewer, automatic download of the trained LoRA and block conversion). Only one Colab job runs at a time. Colab の GPU で学習し、結果を自動で回収・変換します。
+- **Target generation model / 利用予定の生成モデル**: pick the checkpoint you will generate with (works without ComfyUI running); its DiT block count is read and the LoRA's target block layout is decided automatically (`_blk40` / `_blk52` conversion after training). 生成に使うモデルを選ぶと、ブロック数を読み取り、LoRA の構造を自動で決めます。
+- **Master page tabs / マスター画面のタブ**: the "Master & features" page is split into "Master" and "Generate master" tabs. 「マスター」と「マスター生成」のタブに分けました。
+- **Minimum image count / 最低枚数**: the accepted-image count is a minimum, not a fixed number (more is fine). 規定枚数を「最低枚数」に変更（超えてもよい）。
+- Japanese→English prompt translation button. 日本語のプロンプトを英語タグに変換するボタン。
+
 ### Bug fixes / バグ修正
 - **Master image from ComfyUI output was rejected** ("contains nodes that are not allowed" / "differs from the standard layout"): extra standard nodes are allowed, renumbered node IDs are detected by graph links, and non-standard workflows (LLM prompt nodes, wildcards, etc.) are now imported by reading only their settings (model, LoRAs, sampler, negative, size) and rebuilding the standard workflow — foreign nodes are never run. A button lets you explicitly trust unknown node classes. ComfyUI の出力画像をマスターに指定すると、エラーで取り込めなかった不具合。
 

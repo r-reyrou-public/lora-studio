@@ -258,6 +258,31 @@ func (w *Workspace) harden() ([]string, error) {
 			warn = append(warn, Tf("学習のベースモデルの指定が不正だったため、既定に戻しました"))
 		}
 	}
+	switch p.Train.Backend {
+	case "", "local", "colab":
+	default:
+		p.Train.Backend = "local"
+		warn = append(warn, Tf("学習の実行先の指定が不正だったため、ローカルに戻しました"))
+	}
+	if !AllowedModelArch(p.Train.ModelArch) {
+		p.Train.ModelArch = "anima"
+		warn = append(warn, Tf("学習モデルのアーキテクチャ指定が不正だったため、anima に戻しました"))
+	}
+	if p.Train.ModelPreset != "" {
+		if _, ok := FindTrainModelPreset(p.Train.ModelPreset); !ok {
+			p.Train.ModelPreset = "custom"
+		}
+	}
+	switch p.Train.ColabGPU {
+	case "", "T4", "L4", "A100", "H100", "CPU":
+	default:
+		p.Train.ColabGPU = "L4"
+	}
+	switch p.Train.ColabShape {
+	case "", "SHAPE_STANDARD", "SHAPE_HIGHMEM":
+	default:
+		p.Train.ColabShape = "SHAPE_STANDARD"
+	}
 	// 実行するプログラムの場所（ai-toolkit の python）と、通信先は、プロジェクトのファイルからは受け取らない。
 	// 設定（settings.ini）にあれば、そちらを使う。受け取ったプロジェクトに、別のプログラムを指定されても、動かさないため
 	g := pathDefaults

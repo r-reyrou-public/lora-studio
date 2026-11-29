@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -169,10 +170,22 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 				return
 			}
 			a.ws = w
+			autoMsg := ""
+			if _, changed := w.P.SyncTargetGenModel(); changed {
+				_ = w.Save()
+			}
+			if picked, b, ok := w.P.AutoSelectCompatibleCheckpoint(nil); ok {
+				_ = w.Save()
+				autoMsg = Tf("（ブロック数が一致するチェックポイントを自動選択: %s / %d ブロック）", picked, b)
+			}
 			a.resetEditors()
 			a.review = reviewState{}
 			a.page = 2
-			a.setStatus("プロジェクトを開きました: %s", name)
+			if autoMsg != "" {
+				a.setStatus("プロジェクトを開きました: %s %s", name, autoMsg)
+			} else {
+				a.setStatus("プロジェクトを開きました: %s", name)
+			}
 			if w.LoadWarn != "" {
 				a.setStatus("%s", w.LoadWarn)
 			}
@@ -225,6 +238,7 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 		}),
 		a.colored(h.msg, colErr),
 	))
+	items = append(items, a.workflowGuideCard("home"))
 	return items
 }
 
@@ -272,7 +286,15 @@ func (a *App) startEnvCheck() {
 			p = NewProject("", "")
 			a.envP = p
 		}
+		beforeCkpt := p.Gen.Checkpoint
 		items := RunChecks(p, a.root, a.tagger)
+		if p.Gen.Checkpoint != beforeCkpt {
+			a.resetEditors()
+			if a.ws != nil && a.ws.P == p {
+				_ = a.ws.Save()
+			}
+			a.setStatus("ブロック数が一致するチェックポイントを自動選択しました: %s", p.Gen.Checkpoint)
+		}
 		a.mu.Lock()
 		a.checks, a.checking = items, false
 		a.comfyOK = NewComfy(p.ComfyURL).Alive()
@@ -295,9 +317,11 @@ func (a *App) pageEnv(gtx C) []layout.Widget {
 		a.pathField("ComfyUI のフォルダ", "env.cdir", &p.ComfyDir, "", "ComfyUI のフォルダを選ぶ"),
 		a.pathField("ai-toolkit のフォルダ", "env.ai", &p.AiToolkit, "", "ai-toolkit のフォルダを選ぶ"),
 		a.check("タグ付けに GPU を使う（既定は CPU。生成との競合を避けます）", "env.gpu", &p.TaggerGPU),
+		a.colored(Tf("現在のタグ付け実行先（選択中）: %s", a.taggerBackendInfo(p)), colAccent),
 		vgap(4),
 		a.btnW("env.recheck", "再確認", func() { a.startEnvCheck() }),
 	))
+	items = append(items, a.workflowGuideCard("env"))
 	a.mu.Lock()
 	checks := append([]CheckItem(nil), a.checks...)
 	busy := a.checking
@@ -402,33 +426,47 @@ func guessEyeHue(eyes string) float64 {
 }
 
 func (a *App) pageMaster(gtx C) []layout.Widget {
+	a.flushTrApply()
 	if a.ws == nil {
 		return a.needWS()
 	}
 	w := a.ws
 	p := w.P
 	var items []layout.Widget
+	items = append(items, a.choice("m.tab", a.masterTabOrDefault(), [][2]string{{"master", "マスター"}, {"gen", "マスター生成"}}, func(v string) {
+		a.masterTab = v
+	}))
+	if a.masterTabOrDefault() == "gen" {
+		return items
+	}
+	items = append(items, a.targetGenModelCard("m", p))
 	mp := ""
 	if p.Master != "" {
 		mp = filepath.Join(w.Dir, "master", p.Master)
 	}
+	trLbl := a.translateBtnLabel()
 	items = append(items, a.cardW("キャラクターのプロンプト",
 		a.label("このキャラクターの特徴を、プロンプトで入力します（例: black hair, very long hair, blunt bangs, sapphire blue eyes, small breasts, fair skin）。"),
-		a.label("髪・瞳・体型・顔・肌の語は、下の「キャラクターのタグ」の各グループに、自動で振り分けます。マスター画像の生成にも、使います。"),
+		a.label("日本語で入力して「日本語を英語に変換」を押すと、英語タグへ変換できます。髪・瞳・体型・顔・肌の語は、下の「キャラクターのタグ」の各グループに自動で振り分けます。"),
 		vgap(4),
-		a.field("プロンプト", "m.charprompt", &p.CharPrompt, "black hair, very long hair, sapphire blue eyes, ...", 5),
+		a.field("プロンプト", "m.charprompt", &p.CharPrompt, "黒髪, 超ロング, ぱっつん前髪, 青い瞳 / black hair, very long hair, ...", 5),
 		vgap(4),
-		a.btnW("m.split", "グループに振り分ける", func() {
-			if p.SplitCharPrompt() {
-				a.resetEditors()
-				_ = w.Save()
-				a.setStatus("キャラクターのプロンプトを、グループに振り分けました")
-			}
-		}),
+		a.row(
+			a.btnW("m.tr.char", trLbl, func() {
+				a.translatePromptFields(w, []trField{{ptr: &p.CharPrompt}}, nil)
+			}),
+			a.btnW("m.split", "グループに振り分ける", func() {
+				if p.SplitCharPrompt() {
+					a.resetEditors()
+					_ = w.Save()
+					a.setStatus("キャラクターのプロンプトを、グループに振り分けました")
+				}
+			}),
+		),
 	))
 	items = append(items, a.cardW("マスター画像",
 		a.label("ComfyUI で作った画像（プロンプトが埋め込まれたもの）を選びます。埋め込みがない画像は、ComfyUI で再現生成した画像を選んでください。"),
-		a.label("マスター画像がまだない場合は、下の「マスター画像を生成する」で作れます。"),
+		a.label("マスター画像がまだない場合は、「マスター生成」タブで作れます。"),
 		vgap(4),
 		a.label(Tf("現在: %s", firstNonEmpty(mp, T("（未設定）")))),
 		vgap(4),
@@ -506,19 +544,179 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 		a.floatField("瞳の色相(度)", "f.eyehue", &p.EyeHue),
 		a.label("瞳の色相: 青=215 緑=125 紫=280 赤=355 金=45（0なら瞳の測定判定をしません）"),
 		vgap(4),
-		a.btnW("f.recap", "キャプションを作り直す", func() { w.RebuildCaptions(); _ = w.Save(); a.setStatus("キャプションを作り直しました") }),
+		a.row(
+			a.btnW("f.tr", trLbl, func() {
+				a.translatePromptFields(w, []trField{
+					{ptr: &f.HairColor}, {ptr: &f.HairStyle}, {ptr: &f.Eyes},
+					{ptr: &f.Body}, {ptr: &f.Face}, {ptr: &f.Skin}, {ptr: &f.Free},
+					{ptr: &p.HairHue, isHue: true},
+				}, func() {
+					if p.EyeHue == 0 {
+						p.EyeHue = guessEyeHue(f.Eyes)
+					}
+				})
+			}),
+			a.btnW("f.recap", "キャプションを作り直す", func() { w.RebuildCaptions(); _ = w.Save(); a.setStatus("キャプションを作り直しました") }),
+		),
 	))
 	items = append(items, a.cardW("画風とネガティブ",
 		a.field("画風", "m.style", &p.Style, "", 2),
 		a.field("ネガティブ（マスター由来）", "m.neg", &p.Negative, "", 4),
 		a.label("除外ルールで ON のものは、そのネガティブの語が自動で足されます。"),
+		vgap(4),
+		a.btnW("m.tr.style", trLbl, func() {
+			a.translatePromptFields(w, []trField{{ptr: &p.Style}, {ptr: &p.Negative}}, nil)
+		}),
 	))
 	items = append(items, a.masterGenItems()...)
 	items = append(items, a.cardW("完了画面で出す、コピー用プロンプト",
 		func(gtx C) D { return trBody2(a.th, p.CopyPrompt()).Layout(gtx) },
 	))
-	items = append(items, a.cardW("", a.btnW("m.save", "保存", func() { _ = w.Save(); a.setStatus("保存しました") })))
+	allTrLbl := "このタブの日本語をすべて英語に変換"
+	if a.trBusy.Load() {
+		allTrLbl = "英語に変換中..."
+	}
+	items = append(items, a.cardW("", a.row(
+		a.btnW("m.tr.all", allTrLbl, func() {
+			a.translatePromptFields(w, []trField{
+				{ptr: &p.CharPrompt},
+				{ptr: &f.HairColor}, {ptr: &f.HairStyle}, {ptr: &f.Eyes},
+				{ptr: &f.Body}, {ptr: &f.Face}, {ptr: &f.Skin}, {ptr: &f.Free},
+				{ptr: &p.HairHue, isHue: true},
+				{ptr: &p.Style}, {ptr: &p.Negative},
+				{ptr: &p.MasterGen.Composition},
+			}, func() {
+				if p.EyeHue == 0 {
+					p.EyeHue = guessEyeHue(f.Eyes)
+				}
+			})
+		}),
+		a.btnW("m.save", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
+	)))
 	return items
+}
+
+func (a *App) masterTabOrDefault() string {
+	if a.masterTab == "gen" {
+		return "gen"
+	}
+	return "master"
+}
+
+type trField struct {
+	ptr   *string
+	isHue bool
+}
+
+func (a *App) translateBtnLabel() string {
+	if a.trBusy.Load() {
+		return "英語に変換中..."
+	}
+	return "日本語を英語に変換"
+}
+
+func (a *App) translatePromptFields(w *Workspace, fields []trField, after func()) {
+	if w == nil || len(fields) == 0 {
+		return
+	}
+	hasJa := false
+	snapshots := make([]string, len(fields))
+	for i, f := range fields {
+		if f.ptr != nil {
+			snapshots[i] = *f.ptr
+			if HasJapanese(snapshots[i]) {
+				hasJa = true
+			}
+		}
+	}
+	if !hasJa {
+		a.setStatus("変換する日本語がありませんでした")
+		return
+	}
+	if !a.trBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.setStatus("日本語を英語タグへ変換しています...")
+	go func() {
+		defer handlePanic()
+		defer func() {
+			a.trBusy.Store(false)
+			a.invalidate()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		totalConv := 0
+		var unresolved []string
+		var lastErr error
+		results := make([]string, len(fields))
+		changed := make([]bool, len(fields))
+
+		for i, f := range fields {
+			src := snapshots[i]
+			if !HasJapanese(src) {
+				results[i] = src
+				continue
+			}
+			if f.isHue {
+				if en, ok := TranslateHairHueJaToEn(src); ok {
+					results[i] = en
+					changed[i] = true
+					totalConv++
+					continue
+				}
+			}
+			out, n, unres, err := TranslatePromptJaToEn(ctx, src, nil)
+			results[i] = out
+			if n > 0 && out != src {
+				changed[i] = true
+				totalConv += n
+			}
+			if len(unres) > 0 {
+				unresolved = append(unresolved, unres...)
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+
+		a.mu.Lock()
+		a.trApply = func() {
+			for i, f := range fields {
+				if changed[i] && f.ptr != nil {
+					*f.ptr = results[i]
+				}
+			}
+			if after != nil {
+				after()
+			}
+			if totalConv > 0 {
+				a.resetEditors()
+				_ = w.Save()
+			}
+		}
+		a.mu.Unlock()
+		switch {
+		case totalConv > 0 && len(unresolved) == 0:
+			a.setStatus("日本語を英語に変換しました（%d 語）", totalConv)
+		case totalConv > 0 && len(unresolved) > 0:
+			a.setStatus("英語に変換しました（%d 語。未変換 %d 語: %s）", totalConv, len(unresolved), strings.Join(unresolved, ", "))
+		case lastErr != nil:
+			a.setStatus("エラー: 日本語を英語に変換できませんでした: %v", lastErr)
+		default:
+			a.setStatus("変換できる日本語が見つかりませんでした")
+		}
+	}()
+}
+
+func (a *App) flushTrApply() {
+	a.mu.Lock()
+	fn := a.trApply
+	a.trApply = nil
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func imageFit(gtx C, e *imgEntry) D {
