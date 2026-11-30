@@ -63,6 +63,50 @@ func ruleTagScore(r *Rule, tags map[string]float64) (float64, string) {
 	return best, bt
 }
 
+// ownHairTags: キャラの髪色を表すタグ（「髪色」の欄と、インナー判定の基準の髪色から）。例: brown hair
+func (p *Project) ownHairTags() map[string]bool {
+	own := map[string]bool{}
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(s, "_", " ")))
+		s = strings.Trim(s, "()")
+		if i := strings.Index(s, ":"); i > 0 { // (brown hair:1.2) の重み
+			s = s[:i]
+		}
+		if s == "" {
+			return
+		}
+		if !strings.HasSuffix(s, " hair") {
+			s += " hair"
+		}
+		own[s] = true
+	}
+	for _, t := range strings.Split(p.Features.HairColor, ",") {
+		if strings.Contains(strings.ToLower(t), "hair") {
+			add(t)
+		}
+	}
+	if h := strings.TrimSpace(p.HairHue); h != "" && !strings.ContainsAny(h, " ,") {
+		add(h)
+	}
+	return own
+}
+
+// ruleTagScoreExcept: 除くタグ（キャラの髪色）を除いて、最大の確信度を調べる
+func ruleTagScoreExcept(r *Rule, tags map[string]float64, except map[string]bool) (float64, string) {
+	best, bt := 0.0, ""
+	for _, t := range r.Tags {
+		if except[strings.ToLower(t)] {
+			continue
+		}
+		for _, key := range []string{strings.ReplaceAll(t, " ", "_"), t} {
+			if v, ok := tags[key]; ok && v > best {
+				best, bt = v, t
+			}
+		}
+	}
+	return best, bt
+}
+
 // 判定結果。Rule は理由（除外一覧だけで見せる。目視選別の画面には出さない）
 type Verdict struct {
 	Status string
@@ -79,7 +123,17 @@ func Evaluate(p *Project, tags map[string]float64, m *Measure) Verdict {
 			continue
 		}
 		score, tag := ruleTagScore(r, tags)
-		// インナーカラーは、指定した髪色のタグ自体は除外対象にしない（例: black hair）
+		if traitRules[r.ID] && len(p.MasterTraits) > 0 { // マスターにある特徴（例: 胸の大きいキャラの large breasts）は、除外しない
+			ex := map[string]bool{}
+			for _, t := range p.MasterTraits {
+				ex[strings.ToLower(t)] = true
+			}
+			score, tag = ruleTagScoreExcept(r, tags, ex)
+		}
+		// インナーカラーは、キャラの髪色のタグ自体は除外対象にしない（例: 茶髪のキャラの brown hair）
+		if r.Kind == "inner" {
+			score, tag = ruleTagScoreExcept(r, tags, p.ownHairTags())
+		}
 		switch r.Kind {
 		case "tag", "eye_odd", "eye_dark":
 			if score >= r.Threshold && r.Threshold > 0 {
@@ -123,7 +177,7 @@ func Evaluate(p *Project, tags map[string]float64, m *Measure) Verdict {
 func (p *Project) BuildNegative() string {
 	var parts []string
 	for _, r := range p.Rules {
-		if r.Enabled && r.Negative != "" {
+		if r.Enabled && r.Negative != "" && !p.ruleHasTrait(&r) { // キャラの特徴を、ネガティブで消さない
 			parts = append(parts, r.Negative)
 		}
 	}
@@ -150,4 +204,44 @@ func sortedKeys(m map[string]float64) []string {
 	}
 	sort.Slice(k, func(i, j int) bool { return m[k[i]] > m[k[j]] })
 	return k
+}
+
+// キャラの特徴になりうるルール（マスターにあれば、除外しない）。裸・下着、瞳の異常は、マスターにあっても除外する
+var traitRules = map[string]bool{"animal_ears": true, "no_bangs": true, "big_bust": true, "body_off": true}
+
+// ruleHasTrait: このルールのタグが、マスターの特徴に含まれるか
+func (p *Project) ruleHasTrait(r *Rule) bool {
+	if !traitRules[r.ID] {
+		return false
+	}
+	for _, t := range p.MasterTraits {
+		for _, rt := range r.Tags {
+			if strings.EqualFold(t, rt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// MasterTraitsFromTags: マスター画像のタグから、除外ルールに当たるもの（キャラの特徴）を取り出す
+func MasterTraitsFromTags(p *Project, tags map[string]float64) []string {
+	var out []string
+	for i := range p.Rules {
+		r := &p.Rules[i]
+		if !traitRules[r.ID] || r.Threshold <= 0 {
+			continue
+		}
+		for _, t := range r.Tags {
+			v := tags[strings.ReplaceAll(t, " ", "_")]
+			if v2 := tags[t]; v2 > v {
+				v = v2
+			}
+			if v >= r.Threshold {
+				out = append(out, t)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

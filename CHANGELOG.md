@@ -8,6 +8,23 @@
 - **Master page tabs / マスター画面のタブ**: the "Master & features" page is split into "Master" and "Generate master" tabs. 「マスター」と「マスター生成」のタブに分けました。
 - **Minimum image count / 最低枚数**: the accepted-image count is a minimum, not a fixed number (more is fine). 規定枚数を「最低枚数」に変更（超えてもよい）。
 - Japanese→English prompt translation button. 日本語のプロンプトを英語タグに変換するボタン。
+- **Automatic run from base to outfits / 土台から衣装入りまで自動で進める**: generates the base images, tags/judges them, trains the base LoRA, sets it as the base, then generates and judges the outfit images; finished steps are skipped and a completed base LoRA is reused instead of retraining. 終わっている工程は飛ばし、学習済みの土台の LoRA は学習し直さずに使います。
+- **Delete auto-rejected images / 自動除外の画像の削除**: per-image and "delete all" (with confirmation); deleted images are remembered so they are not re-imported. 1 枚ずつ・まとめて削除できます（削除した画像は、取り込み直しません）。
+- Mask-related rules can treat the master's own traits (e.g. the character's hair colour) as allowed. マスターにある特徴（キャラの髪色など）を、除外の対象にしません。
+- Freeze diagnostics: if a frame takes over 8 seconds, all goroutine stacks are written to `crash.log`. 画面が 8 秒以上固まったら、内部の状態を crash.log に記録します。
+
+### Colab fixes / Colab の修正
+- **Overnight Colab run produced nothing**: the runner was looked for only under `/content` (API runtimes use `/`), and the kernel was deleted right after launch so the runtime looked idle. The runner is now located by search, the kernel is kept alive with a periodic keep-alive, and an unreachable/vanished runtime fails the job instead of waiting forever. 学習ランナーが起動せず、朝まで何も起きなかった不具合。
+- **Dependency install failed** (`scipy` had no wheel for Colab's Python): installs prefer binary wheels and retry with only the failing packages relaxed. 依存パッケージのインストールの失敗。
+- **Termination check 3/3 failed** because the old proxy kept answering for a few seconds after deletion: it now waits for the proxy to stop; the automatic run continues when the LoRA was already retrieved. 終了の 3 重チェックが早すぎる判定で未合格になり、自動の進行が止まった不具合。
+- Progress no longer shows preparation steps as training steps; "updated - ago" shows "just now". 準備の進み具合を、学習のステップと取り違えて表示していた不具合。
+
+### Bug fixes / バグ修正
+- **Could not leave the Visual review page**: its key handler covered the whole window and swallowed clicks on the side menu. 目視選別から、ほかのページへ移れなかった不具合。
+- **"Delete" did nothing** for outfit prompts, generation LoRAs and exclusion rules (the click was handled after the page had been built). Deletion now applies on the next frame and is saved. 衣装プロンプト・生成用 LoRA・除外ルールの「削除」が効かなかった不具合。
+- **Outfit images had a different face every time** when generated without a base LoRA: manual outfit generation now refuses to start until a base LoRA is set. 土台の LoRA なしで衣装入りを生成し、顔が毎回変わっていた不具合（未設定なら生成しません）。
+- **"Missing LoRA(s) in local library"** right after "Set as base": LoraManager is now rescanned and the tool waits until it knows the new LoRA. 土台に設定した直後、LoraManager が LoRA を知らずに生成が失敗した不具合。
+- The auto-rejected list could freeze the UI with many images (all thumbnails were decoded every frame); only visible rows are drawn now. Button state for images that are no longer shown is released. 自動除外の一覧が多いと画面が固まるおそれ、ボタンの状態が増え続ける点を修正。
 
 ### Bug fixes / バグ修正
 - **Master image from ComfyUI output was rejected** ("contains nodes that are not allowed" / "differs from the standard layout"): extra standard nodes are allowed, renumbered node IDs are detected by graph links, and non-standard workflows (LLM prompt nodes, wildcards, etc.) are now imported by reading only their settings (model, LoRAs, sampler, negative, size) and rebuilding the standard workflow — foreign nodes are never run. A button lets you explicitly trust unknown node classes. ComfyUI の出力画像をマスターに指定すると、エラーで取り込めなかった不具合。

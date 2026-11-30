@@ -13,11 +13,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -249,7 +251,7 @@ var progLineRe = progRe
 
 func ReadTrainProgress(logPath string) TrainProgress {
 	var tp TrainProgress
-	s, err := readTail(logPath, maxLogTail)
+	s, err := readTailCached(logPath, maxLogTail)
 	if err != nil {
 		return tp
 	}
@@ -279,10 +281,53 @@ func ReadTrainProgress(logPath string) TrainProgress {
 	return tp
 }
 
-var lossCache struct {
+// loss の履歴は、ログごとに持つ（1 段階目・2 段階目を交互に描くと、1 つだけでは毎回読み直しになっていた）
+var lossCache = struct {
 	sync.Mutex
+	m map[string]lossItem
+}{m: map[string]lossItem{}}
+
+type lossItem struct {
 	key string
+	at  time.Time
 	val []float64
+}
+
+// tailCache: ログの末尾。ファイルが変わるまで使い回す（画面の描画のたびに、読み直さない）
+var tailCache = struct {
+	sync.Mutex
+	m map[string]tailItem
+}{m: map[string]tailItem{}}
+
+type tailItem struct {
+	size int64
+	mod  time.Time
+	s    string
+}
+
+func readTailCached(path string, n int64) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	k := fmt.Sprintf("%s|%d", path, n)
+	tailCache.Lock()
+	if c, ok := tailCache.m[k]; ok && c.size == st.Size() && c.mod.Equal(st.ModTime()) {
+		tailCache.Unlock()
+		return c.s, nil
+	}
+	tailCache.Unlock()
+	s, err := readTail(path, n)
+	if err != nil {
+		return "", err
+	}
+	tailCache.Lock()
+	if len(tailCache.m) > 32 {
+		tailCache.m = map[string]tailItem{}
+	}
+	tailCache.m[k] = tailItem{st.Size(), st.ModTime(), s}
+	tailCache.Unlock()
+	return s, nil
 }
 
 // ReadLossSeries: loss の履歴（間引き）。ログが変わるまで、使い回す。巨大なログは、末尾だけ読む
@@ -292,9 +337,11 @@ func ReadLossSeries(logPath string, maxPts int) []float64 {
 		return nil
 	}
 	key := fmt.Sprintf("%s|%d|%d|%d", logPath, st.Size(), st.ModTime().UnixNano(), maxPts)
+	ck := fmt.Sprintf("%s|%d", logPath, maxPts)
 	lossCache.Lock()
-	if lossCache.key == key {
-		v := lossCache.val
+	// 同じなら使い回す。学習中（ログが増え続ける）は、大きな読み込みを 15 秒に 1 回までにする
+	if c, ok := lossCache.m[ck]; ok && (c.key == key || time.Since(c.at) < 15*time.Second) {
+		v := c.val
 		lossCache.Unlock()
 		return v
 	}
@@ -330,7 +377,10 @@ func ReadLossSeries(logPath string, maxPts int) []float64 {
 		out = o2
 	}
 	lossCache.Lock()
-	lossCache.key, lossCache.val = key, out
+	if len(lossCache.m) > 16 {
+		lossCache.m = map[string]lossItem{}
+	}
+	lossCache.m[ck] = lossItem{key, time.Now(), out}
 	lossCache.Unlock()
 	return out
 }
@@ -536,6 +586,25 @@ func logCrash(r any) {
 	if f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 		fmt.Fprintf(f, "%s panic: %v\n%s\n\n", time.Now().Format("2006-01-02 15:04:05"), r, debug.Stack())
 		f.Close()
+	}
+}
+
+// frameStart: 描画を始めた時刻（UnixNano。描画中でなければ 0）
+var frameStart atomic.Int64
+
+// watchFrameStall: 1 回の描画が 8 秒を超えたら（画面が固まったら）、全 goroutine の状態を crash.log に書く（1 回の固まりにつき 1 回）
+func watchFrameStall() {
+	defer handlePanic()
+	var reported int64
+	for range time.Tick(2 * time.Second) {
+		s := frameStart.Load()
+		if s == 0 || s == reported || time.Since(time.Unix(0, s)) < 8*time.Second {
+			continue
+		}
+		reported = s
+		buf := make([]byte, 4<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+		logCrash(Tf("画面の描画が %s 以上止まっています（フリーズ）。全 goroutine の状態:\n%s", time.Since(time.Unix(0, s)).Round(time.Second), buf))
 	}
 }
 

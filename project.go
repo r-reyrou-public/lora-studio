@@ -95,8 +95,9 @@ type Project struct {
 	Style    string   `json:"style"`
 	Negative string   `json:"negative"` // マスター由来のネガティブ
 	// 髪色（インナーカラー判定の基準）と瞳の色相(度)
-	HairHue               string        `json:"hair_color"` // black / brown ... （判定は明るさ中心）
-	EyeHue                float64       `json:"eye_hue"`    // 0〜360
+	HairHue               string        `json:"hair_color"`              // black / brown ... （判定は明るさ中心）
+	MasterTraits          []string      `json:"master_traits,omitempty"` // マスター画像そのものにある、除外ルールのタグ（キャラの特徴として、除外しない）
+	EyeHue                float64       `json:"eye_hue"`                 // 0〜360
 	Rules                 []Rule        `json:"rules"`
 	Outfits               []Outfit      `json:"outfits"`
 	Gen                   GenSettings   `json:"gen"`
@@ -176,6 +177,7 @@ const (
 	StAutoRejected = "auto_rejected" // 自動除外（戻せる）
 	StReview       = "review"        // 要確認（優先表示）
 	StPending      = "pending"       // 未判定
+	StDeleted      = "deleted"       // 削除済み（画像は消した。同じ画像を取り込み直さないよう、記録だけ残す）
 )
 
 type ImgState struct {
@@ -438,6 +440,7 @@ func (w *Workspace) Counts() (acc, rej, auto, rev, pend int) {
 			auto++
 		case StReview:
 			rev++
+		case StDeleted:
 		default:
 			pend++
 		}

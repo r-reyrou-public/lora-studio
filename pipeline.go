@@ -32,6 +32,11 @@ type Task struct {
 	pauseFile   string
 	Started     time.Time
 	Thumbs      []string // 直近の画像
+	NoETA       bool     // 1 件ごとの長さがばらばら（自動の進行など）で、残り時間を出さない
+	// 残り時間の計算: 実際に進んだ分だけの時間と件数（進んでいない間は、数えない。飛ばした分も、数えない）
+	lastEl    time.Duration // 最後に進んだときの、作業時間
+	rateTime  time.Duration
+	rateItems int
 }
 
 func (t *Task) Start(name string, total int) {
@@ -41,6 +46,7 @@ func (t *Task) Start(name string, total int) {
 	t.paused, t.pauseAt, t.pausedTotal, t.pauseFile = false, time.Time{}, 0, ""
 	t.Started = time.Now()
 	t.Thumbs = nil
+	t.NoETA, t.lastEl, t.rateTime, t.rateItems = false, 0, 0, 0
 	t.mu.Unlock()
 	if oldPF != "" {
 		_ = os.Remove(oldPF)
@@ -48,7 +54,35 @@ func (t *Task) Start(name string, total int) {
 }
 func (t *Task) Set(done, total int, msg string) {
 	t.mu.Lock()
+	if done > t.Done {
+		el := t.activeElapsedLocked()
+		dt, n := el-t.lastEl, done-t.Done
+		if dt >= time.Duration(n)*500*time.Millisecond { // 一瞬で進んだ分（生成済みを飛ばした、など）は、速さの計算に入れない
+			t.rateTime += dt
+			t.rateItems += n
+		}
+		t.lastEl = el
+	} else if done < t.Done { // 数え直し（工程が変わった）
+		t.lastEl, t.rateTime, t.rateItems = t.activeElapsedLocked(), 0, 0
+	}
 	t.Done, t.Total, t.Msg = done, total, msg
+	t.mu.Unlock()
+}
+
+// PerItem: 1 件あたりの時間（実際に進んだ分から。まだ分からなければ 0）
+func (t *Task) PerItem() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.NoETA || t.rateItems == 0 {
+		return 0
+	}
+	return t.rateTime / time.Duration(t.rateItems)
+}
+
+// SetNoETA: 残り時間・1 件あたりの時間を出さない
+func (t *Task) SetNoETA() {
+	t.mu.Lock()
+	t.NoETA = true
 	t.mu.Unlock()
 }
 func (t *Task) Finish(err error) {
@@ -221,8 +255,9 @@ func (t *Task) ActiveElapsed() time.Duration {
 func (t *Task) Snap() (name string, done, total int, msg, errs string, running bool, eta time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.Done > 0 && t.Total > t.Done {
-		per := t.activeElapsedLocked() / time.Duration(t.Done)
+	// 残り時間は、実際に進んだ速さから求める。進んでいない間は、増えも減りもしない（最後に進んだときの値のまま）
+	if !t.NoETA && t.rateItems > 0 && t.Total > t.Done {
+		per := t.rateTime / time.Duration(t.rateItems)
 		eta = per * time.Duration(t.Total-t.Done)
 	}
 	return t.Name, t.Done, t.Total, t.Msg, t.Err, t.Running, eta
@@ -535,6 +570,9 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 	}
 	w.mu.Unlock()
 	sort.Slice(todo, func(i, j int) bool { return todo[i].File < todo[j].File })
+	if w.updateMasterTraits() || w.ReevaluateAuto() > 0 { // ルールや髪色を直したあとに、判定を押し直したときのため
+		_ = w.Save()
+	}
 	if len(todo) == 0 {
 		return nil
 	}
@@ -545,13 +583,25 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 	for i, im := range todo {
 		paths[i] = w.ImgPath(im)
 	}
-	t.Set(0, len(todo), "タグ付け中")
-	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, func(d, n int) { t.Set(d, n, Tf("タグ付け中 %d / %d", d, n)) })
+	// 進み具合は「タグ付け n 枚 ＋ 判定 n 枚」で数える（タグ付けの後で、バーが 0 に戻らないように）
+	n2 := len(todo) * 2
+	t.Set(0, n2, Tf("タグ付け中 %d / %d", 0, len(todo)))
+	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, func(d, n int) { t.Set(d, n2, Tf("タグ付け中 %d / %d", d, n)) })
 	if err != nil {
 		return err
 	}
 	if t.Cancelled() || res == nil {
 		return nil
+	}
+	for i, im := range todo { // マスター原本を先に見て、キャラの特徴を決める（その特徴で、ほかの画像を除外しない）
+		if im.File == masterOrigFile {
+			if nt := MasterTraitsFromTags(w.P, res[paths[i]]); strings.Join(nt, ",") != strings.Join(w.P.MasterTraits, ",") {
+				w.P.MasterTraits = nt
+				if len(nt) > 0 {
+					w.Logf("マスター画像にある特徴（%s）は、キャラの特徴として、除外ルールの対象から外します", strings.Join(nt, ", "))
+				}
+			}
+		}
 	}
 	for i, im := range todo {
 		if t.WaitIfPaused() {
@@ -583,7 +633,7 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 		if v.Status == StAutoRejected {
 			w.moveImage(im, "rejected_auto")
 		}
-		t.Set(i+1, len(todo), Tf("判定中 %d / %d", i+1, len(todo)))
+		t.Set(len(todo)+i+1, n2, Tf("判定中 %d / %d", i+1, len(todo)))
 	}
 	w.rebuildOrder()
 	return w.Save()
@@ -707,8 +757,106 @@ func (w *Workspace) RestoreAuto(key string) {
 	w.moveImage(im, "generated")
 	w.mu.Lock()
 	im.Status = StPending
+	if im.Stage == 1 {
+		im.Status = StAccepted // 土台の画像は、目視選別を通さない
+	}
 	w.mu.Unlock()
 	w.rebuildOrder()
+}
+
+// DeleteAutoRejected: 自動除外された画像を、画像とキャプションのファイルごと削除する。
+// 記録は「削除済み」として残す（土台の画像を取り込み直したり、作り直したりしないため）
+func (w *Workspace) DeleteAutoRejected(key string) error {
+	w.mu.Lock()
+	im := w.S.Images[key]
+	if im == nil || im.Status != StAutoRejected {
+		w.mu.Unlock()
+		return nil
+	}
+	rel := im.Rel
+	w.mu.Unlock()
+	if rel != "" {
+		if p := w.relPath(rel); p != "" {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				return Te("画像を削除できません: %w", err)
+			}
+			_ = os.Remove(strings.TrimSuffix(p, filepath.Ext(p)) + ".txt")
+		}
+	}
+	w.mu.Lock()
+	im.Status = StDeleted
+	im.Rel = ""
+	im.Tags = nil
+	w.mu.Unlock()
+	return w.Save()
+}
+
+// DeleteAllAutoRejected: 自動除外された画像をすべて削除する。削除した枚数を返す
+func (w *Workspace) DeleteAllAutoRejected() (int, error) {
+	var keys []string
+	w.mu.Lock()
+	for k, im := range w.S.Images {
+		if im != nil && im.Status == StAutoRejected {
+			keys = append(keys, k)
+		}
+	}
+	w.mu.Unlock()
+	n := 0
+	for _, k := range keys {
+		if err := w.DeleteAutoRejected(k); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+const masterOrigFile = "s1_00_master_original.png"
+
+// updateMasterTraits: マスター画像（土台のマスター原本）のタグから、キャラの特徴を決め直す。変わったら true
+func (w *Workspace) updateMasterTraits() bool {
+	w.mu.Lock()
+	im := w.S.Images[masterOrigFile]
+	var tags map[string]float64
+	if im != nil {
+		tags = im.Tags
+	}
+	w.mu.Unlock()
+	if len(tags) == 0 {
+		return false
+	}
+	nt := MasterTraitsFromTags(w.P, tags)
+	if strings.Join(nt, ",") == strings.Join(w.P.MasterTraits, ",") {
+		return false
+	}
+	w.P.MasterTraits = nt
+	if len(nt) > 0 {
+		w.Logf("マスター画像にある特徴（%s）は、キャラの特徴として、除外ルールの対象から外します", strings.Join(nt, ", "))
+	}
+	return true
+}
+
+// ReevaluateAuto: 自動除外した画像を、いまのルールで判定し直す（ルールや髪色を直したとき）。
+// 除外に当たらなくなったものだけを戻す（目視の結果・合格・要確認は変えない）。戻した数を返す
+func (w *Workspace) ReevaluateAuto() int {
+	var back []string
+	w.mu.Lock()
+	for k, im := range w.S.Images {
+		if im == nil || im.Status != StAutoRejected || len(im.Tags) == 0 {
+			continue
+		}
+		if v := Evaluate(w.P, im.Tags, nil); v.Status != StAutoRejected {
+			back = append(back, k)
+		}
+	}
+	w.mu.Unlock()
+	for _, k := range back {
+		w.RestoreAuto(k)
+	}
+	if len(back) > 0 {
+		w.Logf("いまのルールで判定し直し、自動除外から %d 枚を戻しました", len(back))
+	}
+	return len(back)
 }
 
 func (w *Workspace) AcceptedFiles() []string {
@@ -817,6 +965,7 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 	s1ProgRe := regexp.MustCompile(`^\[(\d+)/(\d+)\]`)
 	buf := make([]byte, 4096)
 	var acc string
+	cur := 0 // いま処理している画像の番号
 	for {
 		n, err := so.Read(buf)
 		if n > 0 {
@@ -826,10 +975,19 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 			for _, l := range lines[:len(lines)-1] {
 				if l = strings.TrimSpace(l); l != "" {
 					w.Logf("土台: %s", l)
-					done, total := t.Done, t.Total
+					_, done, total, _, _, _, _ := t.Snap()
 					if m := s1ProgRe.FindStringSubmatch(l); len(m) == 3 {
-						done = atoiDef(m[1], done)
+						cur = atoiDef(m[1], cur)
 						total = atoiDef(m[2], total)
+						done = cur
+						if strings.Contains(l, "生成中") { // 生成を始めた 1 枚は、まだ終わっていない
+							done = cur - 1
+						}
+					} else if strings.Contains(l, "保存完了") || strings.Contains(l, "スキップします") {
+						done = cur
+					}
+					if done < 0 {
+						done = 0
 					}
 					if strings.HasPrefix(l, "PAUSED") {
 						t.Set(done, total, T("一時停止中（再開待ち）"))
@@ -849,6 +1007,7 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 	}
 	waitErr := cmd.Wait()
 	close(doneWatch)
+	w.invalidateCache("s1prog")
 	if waitErr != nil && !t.Cancelled() {
 		return Te("土台の生成が失敗: %w", waitErr)
 	}

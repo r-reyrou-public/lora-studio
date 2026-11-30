@@ -233,8 +233,13 @@ func (t *TaggerEnv) TagTask(paths []string, gpu bool, task *Task, progress func(
 	sc := bufio.NewScanner(so)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "PAUSED" && task != nil {
-			task.Set(task.Done, task.Total, T("一時停止中（再開待ち）"))
+		if (line == "PAUSED" || line == "RESUMED") && task != nil {
+			_, d, n, _, _, _, _ := task.Snap()
+			msg := T("一時停止中（再開待ち）")
+			if line == "RESUMED" {
+				msg = T("再開しました")
+			}
+			task.Set(d, n, msg)
 			continue
 		}
 		var d, n int

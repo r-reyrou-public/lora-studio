@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ var defaultRoot = func() string {
 var pageNames = []string{"ホーム", "環境チェック", "マスター・特徴", "除外ルール", "衣装・生成設定", "生成と判定", "目視選別", "学習", "Colab・ログ", "完了", "設定"}
 
 func main() {
+	debug.SetMemoryLimit(768 << 20) // 使うメモリが 768MB に近づいたら、こまめに片付ける（上限ではない）
 	if len(os.Args) > 1 && os.Args[1] == "-install-tagger" {
 		err := NewTaggerEnv().Install(func(s string) { fmt.Println(s) })
 		if err != nil {
@@ -76,7 +78,7 @@ func main() {
 			w.Option(app.Maximized.Option())
 		}
 		a := &App{win: w, th: newTheme(), root: set.Root, tagger: NewTaggerEnv(), set: set,
-			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}, mTask: &Task{}, vTask: &Task{}}
+			genTask: &Task{}, anaTask: &Task{}, instTask: &Task{}, s1Task: &Task{}, autoTask: &Task{}, mTask: &Task{}, vTask: &Task{}}
 		a.colab = NewColabManager(&a.set, a.invalidate)
 		a.list.Axis = layout.Vertical
 		a.applyAppearance()
@@ -151,14 +153,23 @@ func (a *App) watchWindow() {
 		}
 		return
 	}
-	if !a.set.RememberWin {
+	a.saveWinPlace(false)
+}
+
+// saveWinPlace: いまの位置と大きさが、保存したものと違えば、設定ファイルに書く（閉じるときは、必ず書く）
+func (a *App) saveWinPlace(closing bool) {
+	if a.hwnd == 0 || !a.placeDone || !a.set.RememberWin {
 		return
 	}
-	if p, ok := getPlacement(a.hwnd); ok && p != a.lastPlace {
-		a.lastPlace = p
-		a.set.Win = p
-		_ = a.set.Save()
+	a.winMu.Lock()
+	defer a.winMu.Unlock()
+	p, ok := getPlacement(a.hwnd)
+	if !ok || (p == a.lastPlace && !closing) {
+		return
 	}
+	a.lastPlace = p
+	a.set.Win = p
+	_ = a.set.Save()
 }
 
 func (a *App) run() error {
@@ -177,6 +188,7 @@ func (a *App) run() error {
 		}
 	}()
 	a.startEnvCheck()
+	go watchFrameStall()
 	for {
 		switch e := a.win.Event().(type) {
 		case app.Win32ViewEvent:
@@ -188,6 +200,7 @@ func (a *App) run() error {
 				}
 				dbg("viewevent %v valid=%v onscreen=%v", e.HWND, a.set.Win.Valid, onScreen(a.set.Win))
 				a.hwndAt = time.Now()
+				hookWindowPlacement(e.HWND, func(closing bool) { a.saveWinPlace(closing) })
 			}
 		case app.DestroyEvent:
 			if a.ws != nil {
@@ -197,13 +210,25 @@ func (a *App) run() error {
 			return e.Err
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
+			a.frameNo++
+			frameStart.Store(time.Now().UnixNano())
+			a.safeDeferred()
 			a.safeLayout(gtx)
 			e.Frame(gtx.Ops)
+			frameStart.Store(0)
+			a.pruneClicks()
 		}
 	}
 }
 
 func (a *App) layoutRoot(gtx C) D {
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(a.layoutMain),
+		layout.Expanded(a.popupLayer), // 原寸の画像（クリックで閉じる）
+	)
+}
+
+func (a *App) layoutMain(gtx C) D {
 	fill(gtx, colBG, gtx.Constraints.Max)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(a.stepper),
@@ -309,8 +334,6 @@ func (a *App) alwaysInfo(gtx C) D {
 			layout.Rigid(a.colored(Tf("学習先: %s", trainDst), trainCol)),
 			layout.Rigid(a.colored(Tf("タグ付け: ローカル (%s)", tagMode), colGray)),
 		)
-		c := NewComfy(a.ws.P.ComfyURL)
-		_ = c
 	}
 	a.mu.Lock()
 	ok := a.comfyOK
@@ -355,15 +378,7 @@ func (a *App) alwaysInfo(gtx C) D {
 		}
 		kids = append(kids,
 			layout.Rigid(vgap(6)),
-			layout.Rigid(a.colored(statusLabel, statusCol)),
-			layout.Rigid(vgap(4)),
-			layout.Rigid(func(gtx C) D {
-				gtx.Constraints.Min.X = gtx.Constraints.Max.X
-				if anyPaused {
-					return a.btnColorW("sb.pause", "作業を再開", colOK, func() { a.togglePauseTasks(active) })(gtx)
-				}
-				return a.btnColorW("sb.pause", "作業を一時停止", colWarn, func() { a.togglePauseTasks(active) })(gtx)
-			}),
+			layout.Rigid(a.colored(statusLabel, statusCol)), // 一時停止・停止のボタンは、各画面の進み具合の下にだけ出す
 		)
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
@@ -387,19 +402,29 @@ func (a *App) statusBar(gtx C) D {
 	return layout.Inset{Left: unit.Dp(8), Right: unit.Dp(8), Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx C) D {
 		var kids []layout.FlexChild
 		if s != "" {
-			kids = append(kids, layout.Rigid(trBody2(a.th, s).Layout))
+			kids = append(kids, layout.Rigid(func(gtx C) D {
+				l := trBody2(a.th, s)
+				l.State = a.selState("sb.status") // ドラッグで選択して Ctrl+C でコピー
+				return l.Layout(gtx)
+			}))
 		}
-		for _, l := range logs {
-			l := l
+		for i, l := range logs {
+			i, l := i, l
 			kids = append(kids, layout.Rigid(func(gtx C) D {
 				c := trCaption(a.th, l)
 				if len(l) > 9 && (contains(l, "エラー") || contains(l, "失敗")) {
 					c.Color = colErr
 				}
+				c.State = a.selState(Tf("sb.log%d", i))
 				return c.Layout(gtx)
 			}))
 		}
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
+		return layout.Flex{Alignment: layout.Start}.Layout(gtx,
+			layout.Flexed(1, func(gtx C) D { return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...) }),
+			layout.Rigid(func(gtx C) D {
+				return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, a.btnW("sb.copy", "ログをコピー", func() { a.copyRecentLog(s) }))
+			}),
+		)
 	})
 }
 
@@ -490,6 +515,16 @@ func dbg(format string, a ...any) {
 	}
 }
 
+// safeDeferred: 前の描画で頼まれた操作を行う（異常が起きても、アプリを落とさない）
+func (a *App) safeDeferred() {
+	defer func() {
+		if r := recover(); r != nil {
+			logCrash(r)
+		}
+	}()
+	a.runDeferred()
+}
+
 // safeLayout: 描画の途中で想定外の異常が起きても、アプリ全体を落とさず、記録して、次の描画に進む
 func (a *App) safeLayout(gtx C) {
 	defer func() {
@@ -501,4 +536,27 @@ func (a *App) safeLayout(gtx C) {
 		}
 	}()
 	a.layoutRoot(gtx)
+}
+
+// copyRecentLog: 状態の文と、直近のログ（最大 200 行）を、クリップボードへコピーする
+func (a *App) copyRecentLog(status string) {
+	var lines []string
+	if status != "" {
+		lines = append(lines, status)
+	}
+	if a.ws != nil {
+		a.ws.mu.Lock()
+		n := len(a.ws.S.Log)
+		from := n - 200
+		if from < 0 {
+			from = 0
+		}
+		lines = append(lines, a.ws.S.Log[from:]...)
+		a.ws.mu.Unlock()
+	}
+	if len(lines) == 0 {
+		return
+	}
+	copyTextToClipboard(strings.Join(lines, "\r\n"))
+	a.setStatus("ログをクリップボードへコピーしました")
 }

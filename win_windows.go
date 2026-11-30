@@ -38,14 +38,19 @@ func getPlacement(hwnd uintptr) (WinPlace, bool) {
 	var wp windowPlacement
 	wp.Length = uint32(unsafe.Sizeof(wp))
 	r, _, _ := pGetWindowPlace.Call(hwnd, uintptr(unsafe.Pointer(&wp)))
-	if r == 0 || wp.ShowCmd == swMinimized {
+	if r == 0 {
 		return WinPlace{}, false
+	}
+	max := wp.ShowCmd == swMaximized
+	if wp.ShowCmd == swMinimized { // 最小化中でも、元に戻したときの位置と大きさを使う
+		const wpfRestoreToMaximized = 0x2
+		max = wp.Flags&wpfRestoreToMaximized != 0
 	}
 	w, h := int(wp.Normal.Right-wp.Normal.Left), int(wp.Normal.Bottom-wp.Normal.Top)
 	if w < 200 || h < 150 {
 		return WinPlace{}, false
 	}
-	return WinPlace{X: int(wp.Normal.Left), Y: int(wp.Normal.Top), W: w, H: h, Max: wp.ShowCmd == swMaximized, Valid: true}, true
+	return WinPlace{X: int(wp.Normal.Left), Y: int(wp.Normal.Top), W: w, H: h, Max: max, Valid: true}, true
 }
 
 // 保存した位置が、いまのモニターの範囲に入っているか（外れていたら使わない）
@@ -246,4 +251,99 @@ func openURLInBrowser(u string) error {
 	} else {
 		return Te("ブラウザを開けませんでした (ShellExecute=%d: %v / explorer: %v)", r, callErr, ferr)
 	}
+}
+
+// ---------- 位置・大きさの変化を、その場で知る ----------
+// ウィンドウのメッセージ（移動・大きさの変更の完了、最大化・元に戻す、閉じる）を横取りして、知らせる。
+// 閉じたあとの DestroyEvent の時点では、ウィンドウが無く、位置を読めないため、閉じる直前（WM_CLOSE）に保存する。
+var (
+	pSetWindowLongPtr = user32.NewProc("SetWindowLongPtrW")
+	pCallWindowProc   = user32.NewProc("CallWindowProcW")
+	oldWndProc        uintptr
+	wndHookCB         uintptr
+	inSizeMove        bool
+)
+
+func hookWindowPlacement(hwnd uintptr, onChange func(closing bool)) {
+	if hwnd == 0 || oldWndProc != 0 {
+		return
+	}
+	const (
+		wmSize, wmClose, wmEnterSizeMove, wmExitSizeMove = 0x0005, 0x0010, 0x0231, 0x0232
+		sizeRestored, sizeMaximized                      = 0, 2
+	)
+	wndHookCB = syscall.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
+		switch msg {
+		case wmEnterSizeMove:
+			inSizeMove = true
+		case wmExitSizeMove:
+			inSizeMove = false
+			onChange(false)
+		case wmSize:
+			if !inSizeMove && (wp == sizeMaximized || wp == sizeRestored) { // 最大化・元に戻す（ドラッグ中は、終わったときにまとめて）
+				onChange(false)
+			}
+		case wmClose:
+			onChange(true)
+		}
+		r, _, _ := pCallWindowProc.Call(oldWndProc, h, msg, wp, lp)
+		return r
+	})
+	const gwlpWndProc = ^uintptr(3) // -4
+	r, _, _ := pSetWindowLongPtr.Call(hwnd, gwlpWndProc, wndHookCB)
+	oldWndProc = r
+}
+
+// ---------- クリップボード ----------
+var (
+	pOpenClipboard    = user32.NewProc("OpenClipboard")
+	pCloseClipboard   = user32.NewProc("CloseClipboard")
+	pEmptyClipboard   = user32.NewProc("EmptyClipboard")
+	pSetClipboardData = user32.NewProc("SetClipboardData")
+	kernel32          = syscall.NewLazyDLL("kernel32.dll")
+	pGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
+	pGlobalFree       = kernel32.NewProc("GlobalFree")
+	pGlobalLock       = kernel32.NewProc("GlobalLock")
+	pGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
+	pMoveMemory       = kernel32.NewProc("RtlMoveMemory")
+)
+
+// setClipboardText: 文字列を、クリップボードに書く（CF_UNICODETEXT）
+func setClipboardText(s string) error {
+	const cfUnicodeText, gmemMoveable = 13, 0x0002
+	u, err := syscall.UTF16FromString(strings.ReplaceAll(s, string(rune(0)), "")) // NUL があると、変換できない
+	if err != nil {
+		return err
+	}
+	runtime.LockOSThread() // クリップボードは、開いたスレッドで閉じる
+	defer runtime.UnlockOSThread()
+	var opened uintptr
+	for i := 0; i < 10; i++ { // ほかのアプリが開いていると失敗するため、少し待って、やり直す
+		if opened, _, _ = pOpenClipboard.Call(0); opened != 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if opened == 0 {
+		return syscall.EINVAL
+	}
+	defer pCloseClipboard.Call()
+	pEmptyClipboard.Call()
+	size := uintptr(len(u) * 2)
+	h, _, _ := pGlobalAlloc.Call(gmemMoveable, size)
+	if h == 0 {
+		return syscall.ENOMEM
+	}
+	p, _, _ := pGlobalLock.Call(h)
+	if p == 0 {
+		pGlobalFree.Call(h)
+		return syscall.ENOMEM
+	}
+	pMoveMemory.Call(p, uintptr(unsafe.Pointer(&u[0])), size)
+	pGlobalUnlock.Call(h)
+	if r, _, _ := pSetClipboardData.Call(cfUnicodeText, h); r == 0 {
+		pGlobalFree.Call(h) // 渡せなかったときだけ、自分で解放する（渡したら、システムのもの）
+		return syscall.EINVAL
+	}
+	return nil
 }

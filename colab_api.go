@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,24 @@ func (e *colabHTTPError) Error() string {
 	return Tf("Colab API エラー (HTTP %d): %s", e.StatusCode, e.Message)
 }
 
+var (
+	htmlTagRe   = regexp.MustCompile(`(?s)<style.*?</style>|<script.*?</script>|<[^>]+>`)
+	htmlSpaceRe = regexp.MustCompile(`\s+`)
+)
+
+// htmlErrorSummary: Google のエラーページ（HTML）を、要点の 1 行にする（ログが HTML で埋まらないように）
+func htmlErrorSummary(s string) string {
+	if !strings.Contains(strings.ToLower(s), "<html") && !strings.HasPrefix(strings.ToLower(s), "<!doctype") {
+		return s
+	}
+	t := strings.TrimSpace(htmlSpaceRe.ReplaceAllString(htmlTagRe.ReplaceAllString(s, " "), " "))
+	t = strings.ReplaceAll(t, "That’s all we know.", "")
+	if len(t) > 300 {
+		t = t[:300] + "..."
+	}
+	return strings.TrimSpace(t)
+}
+
 func IsNotFoundErr(err error) bool {
 	var he *colabHTTPError
 	return errors.As(err, &he) && he.StatusCode == http.StatusNotFound
@@ -54,9 +73,9 @@ type ColabRuntimeSpec struct {
 }
 
 type ColabConnInfo struct {
-	URL        string `json:"url"`
-	Token      string `json:"token"`
-	ExpireTime string `json:"expireTime"`
+	URL        string `json:"url,omitempty"`
+	Token      string `json:"token,omitempty"`
+	ExpireTime string `json:"expireTime,omitempty"` // 空文字は、API が不正な時刻として拒否する
 }
 
 type ColabRuntime struct {
@@ -209,7 +228,7 @@ func parseGoogleHTTPError(code int, raw []byte) error {
 			Details []map[string]any `json:"details"`
 		} `json:"error"`
 	}
-	msg := strings.TrimSpace(string(raw))
+	msg := htmlErrorSummary(strings.TrimSpace(string(raw)))
 	reason := ""
 	if json.Unmarshal(raw, &env) == nil && env.Error.Message != "" {
 		msg = env.Error.Message
@@ -332,58 +351,168 @@ func RuntimeSpecFromSelection(gpu, shape string) ColabRuntimeKey {
 }
 
 func (c *ColabClient) CreateRuntime(ctx context.Context, spec ColabRuntimeKey, runtimeID string) (ColabRuntime, error) {
-	reqID := newUUIDv4()
-	q := url.Values{"requestId": {reqID}}
-	if strings.TrimSpace(runtimeID) != "" {
-		q.Set("runtimeId", strings.TrimSpace(runtimeID))
-	}
-	path := "v1beta/runtimes?" + q.Encode()
-	// 注意: Colab REST API の create ボディは Runtime 直下（runtime ラッパーなし）
-	payload := ColabRuntime{RuntimeSpec: spec}
+	return c.CreateRuntimeProgress(ctx, spec, runtimeID, nil)
+}
 
-	const maxAttempts = 6
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+// CreateRuntimeProgress: progress には、割り当てを待っている時間を 1 分ごとに知らせる
+func (c *ColabClient) CreateRuntimeProgress(ctx context.Context, spec ColabRuntimeKey, runtimeID string, progress func(waited time.Duration)) (ColabRuntime, error) {
+	// 仕様（runtimes.create）: 状態を問い合わせる operations の窓口は無い。runtimeId を自分で決めて頼み、
+	// runtimes.get でできたかを確かめる。作成の要求を何度も送ると、割り当ての処理に干渉するため、送り直さない
+	if strings.TrimSpace(runtimeID) == "" {
+		runtimeID = newRuntimeID()
+	}
+	runtimeID = strings.TrimSpace(runtimeID)
+	q := url.Values{"requestId": {newUUIDv4()}, "runtimeId": {runtimeID}}
+	path := "v1beta/runtimes?" + q.Encode()
+	// 作るときに送るのは runtimeSpec だけ（空の connectionInfo を送ると、400 INVALID_ARGUMENT になる）
+	payload := struct {
+		RuntimeSpec ColabRuntimeKey `json:"runtimeSpec"`
+	}{RuntimeSpec: spec}
+
+	post := func() (ColabOperation, error) {
 		var op ColabOperation
-		err := c.doJSON(ctx, http.MethodPost, path, payload, &op)
-		if err != nil {
+		var err error
+		for attempt := 0; attempt < 6; attempt++ { // 一時的な混雑（503/504）だけ、やり直す（同じ requestId なので、二重には作られない）
+			op = ColabOperation{}
+			err = c.doJSON(ctx, http.MethodPost, path, payload, &op)
 			var he *colabHTTPError
-			if errors.As(err, &he) && (he.StatusCode == http.StatusGatewayTimeout || he.StatusCode == http.StatusServiceUnavailable) {
-				if attempt+1 < maxAttempts {
-					if serr := c.sleepCtx(ctx, c.waitInterval()); serr != nil {
-						return ColabRuntime{}, serr
-					}
-					continue
+			if err != nil && errors.As(err, &he) && (he.StatusCode == http.StatusGatewayTimeout || he.StatusCode == http.StatusServiceUnavailable) {
+				if serr := c.sleepCtx(ctx, c.waitInterval()); serr != nil {
+					return op, serr
 				}
+				continue
 			}
-			return ColabRuntime{}, err
+			break
 		}
+		return op, err
+	}
+	// 操作の結果を、ランタイムかエラーにする（まだなら done=false）
+	result := func(op ColabOperation) (ColabRuntime, bool, error) {
 		if op.Error != nil {
 			reason := extractErrorReason(op.Error.Details)
 			if op.Error.Code == 9 { // FAILED_PRECONDITION
-				return ColabRuntime{}, Te("選択した GPU/TPU (%s) の割り当てに空きがないか権限がありません (%s: %s)", spec.Accelerator, reason, op.Error.Message)
+				return ColabRuntime{}, true, Te("選択した GPU/TPU (%s) の割り当てに空きがないか権限がありません (%s: %s)", spec.Accelerator, reason, op.Error.Message)
 			}
-			return ColabRuntime{}, Te("ランタイム作成エラー (code %d / %s): %s", op.Error.Code, reason, op.Error.Message)
+			if op.Error.Code == 6 { // ALREADY_EXISTS: 同じ ID のランタイムがある（作成済み）
+				rt, err := c.GetRuntime(ctx, "runtimes/"+runtimeID)
+				return rt, err == nil && rt.ConnectionInfo.URL != "", err
+			}
+			return ColabRuntime{}, true, Te("ランタイム作成エラー (code %d / %s): %s", op.Error.Code, reason, op.Error.Message)
 		}
 		if op.Done && len(bytes.TrimSpace(op.Response)) > 0 {
 			var rt ColabRuntime
 			if err := json.Unmarshal(op.Response, &rt); err != nil {
-				return ColabRuntime{}, Te("作成されたランタイム応答の解釈に失敗しました: %v", err)
+				return ColabRuntime{}, true, Te("作成されたランタイム応答の解釈に失敗しました: %v", err)
 			}
+			return rt, true, nil
+		}
+		return ColabRuntime{}, false, nil
+	}
+
+	op, err := post()
+	if err != nil {
+		return ColabRuntime{}, err
+	}
+	if rt, done, err := result(op); done || err != nil {
+		return rt, err
+	}
+	// 作成中: 公式の使い方（v1 の operations.wait / operations.get）で、操作が終わるまで待つ。
+	// 注意: 操作の窓口は v1 にある（v1beta/operations は 404）。作成の要求は、送り直さない
+	if name := strings.TrimSpace(op.Name); name != "" {
+		return c.waitOperation(ctx, name, runtimeID, result, progress)
+	}
+	// 操作の名前が返らなかったときだけ、ランタイムができたかを runtimes.get で確かめる
+	deadline := time.Now().Add(createOpTimeout)
+	wait := c.waitInterval()
+	start, lastNote := time.Now(), time.Now()
+	for time.Now().Before(deadline) {
+		if serr := c.sleepCtx(ctx, wait); serr != nil {
+			return ColabRuntime{}, serr
+		}
+		if wait < 10*time.Second {
+			wait += wait / 2
+		}
+		if rt, gerr := c.GetRuntime(ctx, "runtimes/"+runtimeID); gerr == nil && rt.ConnectionInfo.URL != "" {
 			return rt, nil
-		}
-		if runtimeID != "" {
-			if rt, gerr := c.GetRuntime(ctx, "runtimes/"+runtimeID); gerr == nil && rt.ConnectionInfo.URL != "" {
-				return rt, nil
+		} else if gerr != nil && !IsNotFoundErr(gerr) {
+			var he *colabHTTPError
+			if !(errors.As(gerr, &he) && he.StatusCode >= 500) {
+				return ColabRuntime{}, Te("ランタイムの状態を確認できません: %v", gerr)
 			}
 		}
-		if attempt+1 < maxAttempts {
-			if serr := c.sleepCtx(ctx, c.waitInterval()); serr != nil {
+		// 注意: 作成の途中で、同じ要求を送り直さない。送り直すと、2 つ目の割り当てとして扱われ、
+		// 約 1 分後に NO_RUNTIMES（resource_exhausted）で断られていた（2026-11-29、T4/L4/A100 のすべてで、要求の約 68 秒後に発生）
+		if progress != nil && time.Since(lastNote) >= time.Minute {
+			lastNote = time.Now()
+			progress(time.Since(start))
+		}
+	}
+	// 時間切れ: あとからできて、計算単位を使い続けないように、消しておく
+	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_ = c.DeleteRuntime(dctx, "runtimes/"+runtimeID)
+	cancel()
+	return ColabRuntime{}, Te("ランタイムの作成が %s 以内に終わりませんでした（Colab 側が混み合っている可能性があります。時間をおくか、別の GPU を選んでください）", createOpTimeout)
+}
+
+// waitOperation: v1/operations/{id}:wait で、操作が終わるまで待つ（:wait が使えなければ、v1/operations/{id} を定期的に読む）
+func (c *ColabClient) waitOperation(ctx context.Context, name, runtimeID string, result func(ColabOperation) (ColabRuntime, bool, error), progress func(time.Duration)) (ColabRuntime, error) {
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "/"), "v1/")
+	start, lastNote := time.Now(), time.Now()
+	deadline := start.Add(createOpTimeout)
+	useWait := true
+	for time.Now().Before(deadline) {
+		var op ColabOperation
+		var err error
+		if useWait {
+			err = c.doJSON(ctx, http.MethodGet, "v1/"+name+":wait?timeout=30s", nil, &op)
+			if err != nil && ctx.Err() == nil {
+				var he *colabHTTPError
+				if errors.As(err, &he) && (he.StatusCode == http.StatusNotFound || he.StatusCode == http.StatusNotImplemented || he.StatusCode == http.StatusBadRequest) {
+					useWait = false // :wait が使えない。get で読む
+					err = c.doJSON(ctx, http.MethodGet, "v1/"+name, nil, &op)
+				}
+			}
+		} else {
+			err = c.doJSON(ctx, http.MethodGet, "v1/"+name, nil, &op)
+		}
+		if ctx.Err() != nil {
+			return ColabRuntime{}, ctx.Err()
+		}
+		if err != nil {
+			var he *colabHTTPError
+			if !(errors.As(err, &he) && (he.StatusCode >= 500 || he.StatusCode == http.StatusTooManyRequests)) {
+				return ColabRuntime{}, Te("ランタイム作成の状態を確認できません: %v", err)
+			}
+		} else if rt, done, rerr := result(op); done || rerr != nil {
+			if rerr == nil && rt.ConnectionInfo.URL == "" && rt.Name != "" { // 応答に接続情報が無ければ、読み直す
+				if full, gerr := c.GetRuntime(ctx, rt.Name); gerr == nil {
+					rt = full
+				}
+			}
+			return rt, rerr
+		}
+		if progress != nil && time.Since(lastNote) >= time.Minute {
+			lastNote = time.Now()
+			progress(time.Since(start))
+		}
+		if !useWait || err != nil {
+			if serr := c.sleepCtx(ctx, 3*time.Second); serr != nil {
 				return ColabRuntime{}, serr
 			}
 		}
 	}
-	return ColabRuntime{}, Te("ランタイムの作成が完了しませんでした（時間切れまたは未完了）")
+	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	_ = c.DeleteRuntime(dctx, "runtimes/"+runtimeID) // あとからできて、計算単位を使い続けないように
+	cancel()
+	return ColabRuntime{}, Te("ランタイムの作成が %s 以内に終わりませんでした（Colab 側が混み合っている可能性があります。時間をおくか、別の GPU を選んでください）", createOpTimeout)
 }
+
+// newRuntimeID: ランタイムの ID（英小文字で始まり、英小文字・数字・ハイフンで 63 文字以内）
+func newRuntimeID() string {
+	return "lorastudio-" + strings.ReplaceAll(newUUIDv4(), "-", "")[:16]
+}
+
+var createOpTimeout = 10 * time.Minute
 
 // ---------- Jupyter Server REST / WebSocket クライアント ----------
 
@@ -1066,15 +1195,28 @@ if p.exists():
 		proxyDown := true
 		proxyMsg := ""
 		if conn.URL != "" {
-			pctx, pc := context.WithTimeout(ctx, 5*time.Second)
+			// 削除の直後は、旧プロキシがしばらく応答し続けることがある。少し待ちながら、止まるのを確かめる
 			pj := &JupyterClient{BaseURL: conn.URL, Token: conn.Token, HTTP: &http.Client{Timeout: 5 * time.Second}}
-			code, perr := pj.CheckStatus(pctx)
-			pc()
-			if perr == nil && code == http.StatusOK {
+			const proxyTries = 20
+			for attempt := 1; attempt <= proxyTries; attempt++ {
+				pctx, pc := context.WithTimeout(ctx, 5*time.Second)
+				code, perr := pj.CheckStatus(pctx)
+				pc()
+				if !(perr == nil && code == http.StatusOK) {
+					proxyDown = true
+					proxyMsg = "旧プロキシ疎通断絶を確認"
+					break
+				}
 				proxyDown = false
 				proxyMsg = "旧プロキシ URL がまだ HTTP 200 を返しています"
-			} else {
-				proxyMsg = "旧プロキシ疎通断絶を確認"
+				if attempt == 1 {
+					logMsg("[チェック 3/3] 旧プロキシがまだ応答しています。止まるまで待ちます...")
+				}
+				if attempt < proxyTries {
+					if client.sleepCtx(ctx, 2*client.waitInterval()) != nil {
+						break
+					}
+				}
 			}
 		} else {
 			proxyMsg = "旧プロキシ URL なし"

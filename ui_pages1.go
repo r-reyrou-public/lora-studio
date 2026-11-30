@@ -489,8 +489,14 @@ func (a *App) pageMaster(gtx C) []layout.Widget {
 				return D{}
 			}
 			return a.card(gtx, "", func(gtx C) D {
-				gtx.Constraints.Max.Y = gtx.Dp(unit.Dp(360))
-				return imageFit(gtx, e)
+				c := a.click("master.preview")
+				for c.Clicked(gtx) {
+					a.popup = mp // クリックで原寸
+				}
+				return c.Layout(gtx, func(gtx C) D {
+					gtx.Constraints.Max.Y = gtx.Dp(unit.Dp(360))
+					return imageFit(gtx, e)
+				})
 			})
 		})
 	}
@@ -740,14 +746,27 @@ func (a *App) pageRules(gtx C) []layout.Widget {
 		a.label("ルールは設定データです。ON/OFF、しきい値、判定に使うタグ、生成時のネガティブを変えられます。"),
 		a.label("「自動除外」しきい値以上で除外（あとで戻せます）、「要確認」しきい値以上は目視選別で優先して表示します。0 で使いません。"),
 	))
-	del := -1
 	for i := range p.Rules {
 		i := i
 		r := &p.Rules[i]
 		tags := strings.Join(r.Tags, ", ")
 		items = append(items, a.cardW("",
 			a.row(a.check(Tf("%s（%s）", T(r.Name), T(kindName(r.Kind))), "r.en."+r.ID, &r.Enabled),
-				a.btnW("r.del."+r.ID, "削除", func() { del = i })),
+				a.btnW("r.del."+r.ID, "削除", func() {
+					id := r.ID
+					a.later(func() {
+						for j := range p.Rules { // 位置ではなく ID で探す（その間に一覧が変わっても、別のルールを消さない）
+							if p.Rules[j].ID == id {
+								name := p.Rules[j].Name
+								p.Rules = append(p.Rules[:j], p.Rules[j+1:]...)
+								a.resetEditors()
+								_ = w.Save()
+								a.setStatus("除外ルールを削除しました: %s", T(name))
+								return
+							}
+						}
+					})
+				})),
 			a.floatField("自動除外 しきい値", "r.th."+r.ID, &r.Threshold),
 			a.floatField("要確認 しきい値", "r.rv."+r.ID, &r.ReviewAt),
 			a.field("タグ（カンマ区切り）", "r.tags."+r.ID, &tags, "", 2),
@@ -758,10 +777,6 @@ func (a *App) pageRules(gtx C) []layout.Widget {
 				return func(gtx C) D { return D{} }
 			}(),
 		))
-	}
-	if del >= 0 {
-		p.Rules = append(p.Rules[:del], p.Rules[del+1:]...)
-		a.resetEditors()
 	}
 	nn := a.rulesUI.newName
 	items = append(items, a.cardW("ルールを追加（タグ判定）",

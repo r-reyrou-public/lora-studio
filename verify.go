@@ -164,13 +164,14 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 		}
 	}
 	total := len(jobs)
+	all := total * 2 // 進み具合は「生成 ＋ タグ付け」で数える（タグ付けの間も、バーが進むように）
 	done := 0
-	t.Set(0, total, T("ComfyUI に投入中"))
+	t.Set(0, all, T("ComfyUI に投入中"))
 	for _, j := range jobs {
 		if t.WaitIfPaused() {
 			return nil
 		}
-		t.Set(done, total, Tf("生成中 %d / %d", done+1, total))
+		t.Set(done, all, Tf("生成中 %d / %d", done+1, total))
 		id, err := c.Submit(BuildPrompt(master, &pc, j.g))
 		if err != nil {
 			return Te("投入に失敗: %w", err)
@@ -194,7 +195,7 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 			}
 			t.AddThumb(dst)
 			done++
-			t.Set(done, total, Tf("生成中 %d / %d", done, total))
+			t.Set(done, all, Tf("生成中 %d / %d", done, total))
 			break
 		}
 	}
@@ -202,12 +203,12 @@ func (w *Workspace) RunVerify(c *Comfy, tg *TaggerEnv, loras []string, t *Task) 
 		return nil
 	}
 	// 判定（WD タガーのタグ）
-	t.Set(done, total, T("タグ付け中"))
+	t.Set(done, all, T("タグ付け中"))
 	paths := make([]string, len(jobs))
 	for i, j := range jobs {
 		paths[i] = filepath.Join(w.verifyDir(), j.file)
 	}
-	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, nil)
+	res, err := tg.TagTask(paths, w.P.TaggerGPU, t, func(d, n int) { t.Set(total+d, all, Tf("タグ付け中 %d / %d", d, n)) })
 	if err != nil {
 		return err
 	}

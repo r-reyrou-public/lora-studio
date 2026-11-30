@@ -75,11 +75,6 @@ func (a *App) verifyItems(saved []string) []layout.Widget {
 		vgap(4),
 		a.row(
 			a.btnW("v.run", "検証生成を実行", func() { a.startVerify() }),
-			a.pauseResumeBtn("v.pause", a.vTask),
-			a.btnColorW("v.stop", "停止", colErr, func() {
-				a.vTask.Cancel()
-				a.setStatus("検証を停止しました")
-			}),
 		),
 	))
 	items = append(items, a.taskCard("検証の進み具合", a.vTask))

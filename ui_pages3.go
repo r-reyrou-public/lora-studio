@@ -313,9 +313,20 @@ func (a *App) trainFiles(stage int) []string {
 }
 
 func (a *App) startTrain(name string, stage, steps int) {
+	a.train.confirm, a.train.msg = "", ""
+	go func() {
+		defer handlePanic()
+		if err := a.launchTrain(name, stage, steps); err != nil {
+			a.train.msg = err.Error()
+			a.invalidate()
+		}
+	}()
+}
+
+// launchTrain: 学習を始める（ローカル: ai-toolkit を起動、Colab: ジョブを始める）。終わるのは待たない
+func (a *App) launchTrain(name string, stage, steps int) error {
 	w := a.ws
 	w.P.Sanitize()
-	a.train.confirm, a.train.msg = "", ""
 	if w.P.Train.Backend == "colab" {
 		gpu := w.P.Train.ColabGPU
 		shape := w.P.Train.ColabShape
@@ -325,52 +336,37 @@ func (a *App) startTrain(name string, stage, steps int) {
 		if shape == "" {
 			shape = firstNonEmpty(a.set.ColabDefaultShape, "SHAPE_STANDARD")
 		}
-		go func() {
-			defer handlePanic()
-			if err := a.colab.StartJob(w, name, stage, steps, gpu, shape); err != nil {
-				a.train.msg = err.Error()
-				a.invalidate()
-				return
-			}
-			a.setStatus("Colab 学習を開始しました: %s（%d ステップ / %s）", name, steps, gpu)
-		}()
-		return
+		if err := a.colab.StartJob(w, name, stage, steps, gpu, shape); err != nil {
+			return err
+		}
+		a.setStatus("Colab 学習を開始しました: %s（%d ステップ / %s）", name, steps, gpu)
+		return nil
 	}
 	files := a.trainFiles(stage)
-	go func() {
-		defer handlePanic()
-		c := NewComfy(w.P.ComfyURL)
-		if c.Alive() {
-			_ = c.Free() // ComfyUI のモデルを解放して、VRAM を空ける
-			time.Sleep(3 * time.Second)
-		}
-		if err := w.ValidateDataset(files); err != nil {
-			a.train.msg = err.Error()
-			a.invalidate()
-			return
-		}
-		if err := trainingResourceCheck(w.Dir); err != nil {
-			a.train.msg = err.Error()
-			a.invalidate()
-			return
-		}
-		dir, n, err := w.BuildDataset(stage, files)
-		if err != nil {
-			a.train.msg = err.Error()
-			a.invalidate()
-			return
-		}
-		yml := w.TrainYAML(name, dir, steps)
-		models := filepath.Join(w.P.ComfyDir, "models")
-		if _, err := w.StartTraining(name, yml, models); err != nil {
-			a.train.msg = err.Error()
-			a.invalidate()
-			return
-		}
-		w.S.Stage = Tf("train%d", stage)
-		_ = w.Save()
-		a.setStatus("学習を開始しました: %s（画像 %d 枚、%d ステップ）", name, n, steps)
-	}()
+	c := NewComfy(w.P.ComfyURL)
+	if c.Alive() {
+		_ = c.Free() // ComfyUI のモデルを解放して、VRAM を空ける
+		time.Sleep(3 * time.Second)
+	}
+	if err := w.ValidateDataset(files); err != nil {
+		return err
+	}
+	if err := trainingResourceCheck(w.Dir); err != nil {
+		return err
+	}
+	dir, n, err := w.BuildDataset(stage, files)
+	if err != nil {
+		return err
+	}
+	yml := w.TrainYAML(name, dir, steps)
+	models := filepath.Join(w.P.ComfyDir, "models")
+	if _, err := w.StartTraining(name, yml, models); err != nil {
+		return err
+	}
+	w.S.Stage = Tf("train%d", stage)
+	_ = w.Save()
+	a.setStatus("学習を開始しました: %s（画像 %d 枚、%d ステップ）", name, n, steps)
+	return nil
 }
 
 func (a *App) useAsBase(f string) {
@@ -406,6 +402,14 @@ func (a *App) useAsBaseNow(f string) {
 			}
 			base = strings.TrimSuffix(filepath.Base(d2[0]), ".safetensors")
 			w.Logf("%s", info)
+		}
+	}
+	// 置いただけでは LoraManager が知らないため、再スキャンして、認識されるまで待つ（しないと /prompt が
+	// 「Missing LoRA(s) in local library」で通らない）
+	if c := NewComfy(w.P.ComfyURL); c.Alive() {
+		deployed := filepath.Join(filepath.Dir(dst[0]), base+".safetensors")
+		if err := rescanLoraManager(c, []string{deployed}, 90*time.Second); err != nil {
+			w.Logf("LoraManager の再スキャン: %v", err)
 		}
 	}
 	w.P.BaseLora = "Anima/" + base
@@ -552,6 +556,33 @@ func (a *App) deployAndRegister(files []string) {
 	}
 	a.setStatus("配置と LoraManager への登録が終わりました（%d 個）", len(dst))
 	beep()
+}
+
+// rescanLoraManager: LoraManager を全件再スキャンし、指定の LoRA の .metadata.json ができる（認識される）まで待つ
+func rescanLoraManager(c *Comfy, files []string, timeout time.Duration) error {
+	r, err := c.Client.Get(c.Base + "/api/lm/loras/scan?full_rebuild=true")
+	if err != nil {
+		return err
+	}
+	r.Body.Close()
+	deadline := time.Now().Add(timeout)
+	for {
+		missing := ""
+		for _, f := range files {
+			if _, err := os.Stat(strings.TrimSuffix(f, ".safetensors") + ".metadata.json"); err != nil {
+				missing = filepath.Base(f)
+				break
+			}
+		}
+		if missing == "" {
+			time.Sleep(2 * time.Second) // 一覧への反映を少し待つ
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return Te("LoraManager が .metadata.json を作っていません: %s", missing)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // LoraManager: 全件再スキャン → 自動作成された .metadata.json に base_model / trainedWords を書く → 再スキャン

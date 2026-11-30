@@ -54,11 +54,6 @@ func (a *App) masterGenItems() []layout.Widget {
 		vgap(6),
 		a.row(
 			a.btnW("mg.go", "候補を生成する", func() { a.startMasterGen() }),
-			a.pauseResumeBtn("mg.pause", a.mTask),
-			a.btnColorW("mg.stop", "停止", colErr, func() {
-				a.mTask.Cancel()
-				a.setStatus("マスター候補の生成を停止しました")
-			}),
 			a.btnW("mg.save", "保存", func() { _ = w.Save(); a.setStatus("保存しました") }),
 		),
 	))
@@ -83,12 +78,8 @@ func (a *App) masterGenItems() []layout.Widget {
 							cp := cp
 							cols = append(cols, layout.Flexed(1, func(gtx C) D {
 								return layout.Inset{Right: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
-									e := a.loadImage(cp)
 									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-										layout.Rigid(func(gtx C) D {
-											gtx.Constraints.Max.Y = gtx.Dp(unit.Dp(300))
-											return fitImage(gtx, e, 1)
-										}),
+										layout.Rigid(a.thumbW(cp, 400, 300)), // クリックで原寸
 										layout.Rigid(func(gtx C) D {
 											d, ok := a.btn(gtx, "mg.use."+cp, "これをマスターにする")
 											if ok {

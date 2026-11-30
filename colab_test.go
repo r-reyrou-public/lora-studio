@@ -228,6 +228,9 @@ func TestColabRESTClient(t *testing.T) {
 	if _, hasSpec := seenBody["runtimeSpec"]; !hasSpec {
 		t.Fatalf("CreateRuntime ボディに runtimeSpec がありません: %+v", seenBody)
 	}
+	if _, hasConn := seenBody["connectionInfo"]; hasConn { // 空の expireTime で 400 INVALID_ARGUMENT になる
+		t.Fatalf("CreateRuntime ボディに connectionInfo を送っています: %+v", seenBody)
+	}
 
 	// FAILED_PRECONDITION エラー処理
 	if _, err := cl.CreateRuntime(ctx, RuntimeSpecFromSelection("H100", "SHAPE_STANDARD"), ""); err == nil || !strings.Contains(err.Error(), "ACCELERATOR_UNAVAILABLE") {
@@ -661,7 +664,7 @@ func TestColabEndToEndJob(t *testing.T) {
 		_ = websocket.JSON.Send(ws, map[string]any{
 			"msg_type":      "stream",
 			"parent_header": map[string]any{"msg_id": req.Header.MsgID},
-			"content":       map[string]any{"name": "stdout", "text": "RUNNER_LAUNCHED\n"},
+			"content":       map[string]any{"name": "stdout", "text": "RUNNER_LAUNCHED /content/lorastudio_job\n"},
 		})
 		_ = websocket.JSON.Send(ws, map[string]any{
 			"msg_type":      "execute_reply",
@@ -1047,5 +1050,111 @@ func TestStartOAuthBrowserLoginCancel(t *testing.T) {
 	}
 	if time.Since(t0) > 2*time.Second {
 		t.Fatalf("キャンセルが即座に反映されませんでした: %v", time.Since(t0))
+	}
+}
+
+// 公式の使い方: 作成は 1 回だけ送り、v1/operations/{id}:wait で終わるまで待つ（v1beta/operations は無い）
+func TestCreateRuntimeWaitsForOperation(t *testing.T) {
+	posts, waits := 0, 0
+	rid := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes":
+			posts++
+			rid = r.URL.Query().Get("runtimeId")
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-1", "done": false})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/operations/op-1:wait":
+			waits++
+			if r.URL.Query().Get("timeout") == "" {
+				t.Errorf(":wait に timeout がありません")
+			}
+			if waits < 3 {
+				_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-1", "done": false})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-1", "done": true,
+				"response": map[string]any{"name": "runtimes/" + rid, "connectionInfo": map[string]any{"url": "https://x", "token": "t"}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cl := &ColabClient{BaseURL: srv.URL, ProjectID: "p", RetryWait: time.Millisecond,
+		TokenFn: func(context.Context) (string, error) { return "tok", nil }}
+	rt, err := cl.CreateRuntime(context.Background(), RuntimeSpecFromSelection("L4", "SHAPE_STANDARD"), "")
+	if err != nil || rt.ConnectionInfo.URL != "https://x" {
+		t.Fatalf("作成の完了を待てていません: %v %+v", err, rt)
+	}
+	if posts != 1 || waits != 3 {
+		t.Fatalf("作成 %d 回（1 回のはず）、待ち %d 回（3 回のはず）", posts, waits)
+	}
+}
+
+// 操作が、割り当てのエラーで終わったら、その理由を返す
+func TestCreateRuntimeOperationError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-2", "done": false})
+		case r.URL.Path == "/v1/operations/op-2:wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-2", "done": true,
+				"error": map[string]any{"code": 9, "message": "no capacity", "details": []map[string]any{{"reason": "NO_RUNTIMES"}}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cl := &ColabClient{BaseURL: srv.URL, ProjectID: "p", RetryWait: time.Millisecond,
+		TokenFn: func(context.Context) (string, error) { return "tok", nil }}
+	if _, err := cl.CreateRuntime(context.Background(), RuntimeSpecFromSelection("T4", "SHAPE_STANDARD"), ""); err == nil || !isNoRuntimesErr(err) {
+		t.Fatalf("割り当てのエラーを返していません: %v", err)
+	}
+}
+
+func TestHTMLErrorSummary(t *testing.T) {
+	h := "<!DOCTYPE html><html><style>*{margin:0}</style><p><b>404.</b> <ins>That’s an error.</ins><p>The requested URL <code>/v1beta/x</code> was not found on this server. <ins>That’s all we know.</ins>"
+	got := htmlErrorSummary(h)
+	if strings.Contains(got, "<") || strings.Contains(got, "margin") || !strings.Contains(got, "/v1beta/x") {
+		t.Fatalf("要約が不正: %q", got)
+	}
+}
+
+// 空きが無いときは、同じ GPU の別のメモリの種類だけを候補にする
+func TestAlternativeShapes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"runtimeSpecs": []ColabRuntimeSpec{
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "T4", "SHAPE_STANDARD"}, Eligible: true},
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "T4", "SHAPE_HIGHMEM"}, Eligible: true},
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "A100", "SHAPE_HIGHMEM"}, Eligible: true},
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "H100", "SHAPE_HIGHMEM"}, Eligible: false},
+		}})
+	}))
+	defer srv.Close()
+	cl := &ColabClient{BaseURL: srv.URL, ProjectID: "p", TokenFn: func(context.Context) (string, error) { return "tok", nil }}
+	alts := alternativeShapes(context.Background(), cl, RuntimeSpecFromSelection("T4", "SHAPE_STANDARD"))
+	if len(alts) != 1 || alts[0].Shape != "SHAPE_HIGHMEM" || alts[0].Accelerator != "T4" {
+		t.Fatalf("候補が不正: %+v", alts)
+	}
+	if !isNoRuntimesErr(Te("x (NO_RUNTIMES: CreateAssignment: generic::resource_exhausted)")) || isNoRuntimesErr(Te("permission denied")) {
+		t.Fatal("NO_RUNTIMES の判定が不正")
+	}
+}
+
+// 使えない組み合わせ（L4 のハイメモリ）は、同じ GPU の使える種類に直す。GPU 自体が使えなければ、止める
+func TestFitEligibleSpec(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"runtimeSpecs": []ColabRuntimeSpec{
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "L4", "SHAPE_STANDARD"}, Eligible: true},
+			{Key: ColabRuntimeKey{"VARIANT_GPU", "H100", "SHAPE_STANDARD"}, Eligible: false},
+		}})
+	}))
+	defer srv.Close()
+	cl := &ColabClient{BaseURL: srv.URL, ProjectID: "p", TokenFn: func(context.Context) (string, error) { return "tok", nil }}
+	ctx := context.Background()
+	if got, ok, _ := fitEligibleSpec(ctx, cl, RuntimeSpecFromSelection("L4", "SHAPE_HIGHMEM")); !ok || got.Shape != "SHAPE_STANDARD" {
+		t.Fatalf("L4 のハイメモリを、標準に直していません: %+v", got)
+	}
+	if _, ok, note := fitEligibleSpec(ctx, cl, RuntimeSpecFromSelection("H100", "SHAPE_STANDARD")); ok || note == "" {
+		t.Fatal("使えない GPU で、止めていません")
 	}
 }

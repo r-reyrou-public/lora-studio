@@ -385,8 +385,15 @@ func (a *App) colabManualStopCard() layout.Widget {
 
 	// 2. API 上の稼働中ランタイム一覧と個別/全終了
 	var listBtns []layout.Widget
-	listBtns = append(listBtns, a.btnW("cb.rt.refresh", "稼働中ランタイム一覧を取得", func() {
-		a.colab.RefreshRuntimes()
+	refreshLbl := "稼働中ランタイム一覧を取得"
+	if snap.ListBusy {
+		refreshLbl = "取得中..."
+	}
+	listBtns = append(listBtns, a.btnW("cb.rt.refresh", refreshLbl, func() {
+		if !snap.ListBusy {
+			a.setStatus("稼働ランタイム一覧を Colab に要求しました")
+			a.colab.RefreshRuntimes()
+		}
 	}))
 	if ui.confirmKillAll {
 		listBtns = append(listBtns,
@@ -405,10 +412,23 @@ func (a *App) colabManualStopCard() layout.Widget {
 	}
 	ws = append(ws, a.row(listBtns...), vgap(4))
 
+	// 一覧の取得の状態（送ったか・結果はどうか）
+	switch {
+	case snap.ListBusy:
+		ws = append(ws, a.colored("取得中: Colab に一覧を要求しています（GET v1beta/runtimes）...", colAccent))
+	case snap.ListAt.IsZero():
+		ws = append(ws, a.label("まだ取得していません。「稼働中ランタイム一覧を取得」で、Colab に問い合わせます。"))
+	case snap.ListErr != "":
+		ws = append(ws, a.colored(Tf("取得に失敗しました（%s）: %s", snap.ListAt.Format("15:04:05"), snap.ListErr), colErr))
+	default:
+		ws = append(ws, a.colored(Tf("取得しました（%s）: 稼働中のランタイム %d 件", snap.ListAt.Format("15:04:05"), len(snap.RemoteRuntimes)), colOK))
+	}
 	if len(snap.RemoteRuntimes) == 0 {
-		ws = append(ws, a.label("取得済みの稼働ランタイム: 0 件（「稼働中ランタイム一覧を取得」で最新状態を確認できます）"))
+		if !snap.ListAt.IsZero() && snap.ListErr == "" {
+			ws = append(ws, a.label("稼働中のランタイムはありません（計算単位は消費されていません）。"))
+		}
 	} else {
-		ws = append(ws, a.colored(Tf("取得済みの稼働ランタイム: %d 件", len(snap.RemoteRuntimes)), colWarn))
+		ws = append(ws, a.colored(Tf("取得済みの稼働ランタイム: %d 件（動いている間、計算単位を消費します）", len(snap.RemoteRuntimes)), colWarn))
 		for _, rt := range snap.RemoteRuntimes {
 			rt := rt
 			ws = append(ws, a.row(
@@ -479,7 +499,7 @@ func (a *App) currentLogSource() (text string, filePath string) {
 		}
 		s1, _ := a.ws.trainNames()
 		p := a.ws.path("logs", "train_"+s1+".log")
-		raw, _ := readTail(p, 256<<10)
+		raw, _ := readTailCached(p, 64<<10)
 		return formatLogForViewer(raw), p
 	case 2:
 		if a.ws == nil {
@@ -487,14 +507,14 @@ func (a *App) currentLogSource() (text string, filePath string) {
 		}
 		_, s2 := a.ws.trainNames()
 		p := a.ws.path("logs", "train_"+s2+".log")
-		raw, _ := readTail(p, 256<<10)
+		raw, _ := readTailCached(p, 64<<10)
 		return formatLogForViewer(raw), p
 	case 3:
 		if a.ws == nil {
 			return "プロジェクトを開くとツールログを表示できます。", ""
 		}
 		p := a.ws.path("logs", "tool.log")
-		raw, _ := readTail(p, 256<<10)
+		raw, _ := readTailCached(p, 64<<10)
 		return formatLogForViewer(raw), p
 	}
 	return "", ""
@@ -865,10 +885,7 @@ func (a *App) pageColab(gtx C) []layout.Widget {
 func copyTextToClipboard(s string) {
 	go func() {
 		defer handlePanic()
-		cmd := exec.Command("powershell", "-NoProfile", "-STA", "-Command", "[Console]::InputEncoding=[Text.Encoding]::UTF8; $input | Set-Clipboard")
-		hideWindow(cmd)
-		cmd.Stdin = strings.NewReader(s)
-		_ = cmd.Run()
+		_ = setClipboardText(s) // Windows のクリップボードへ、UTF-16 で直接書く（PowerShell 経由は、文字コードの違いで化けた）
 	}()
 }
 

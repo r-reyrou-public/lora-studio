@@ -47,9 +47,16 @@ var (
 var stageNames = []string{"マスター", "土台の生成", "土台の学習", "衣装の生成", "自動除外", "目視選別", "本学習", "完了"}
 
 type App struct {
-	win       *app.Window
-	masterTab string // マスター・特徴の画面の内側のタブ（"" / "master": マスター、"gen": マスター生成）
-	th        *material.Theme
+	win            *app.Window
+	frameNo        uint64                        // 描画の回数（画像のキャッシュの古さ）
+	sels           map[string]*widget.Selectable // 選択してコピーできる文字の状態
+	popup          string                        // 原寸で表示している画像（"" なら出さない）
+	thumbs         map[string]*imgEntry          // 縮小したサムネイル
+	autoConfirm    bool                          // 「自動で進める」の確認中
+	autoDelConfirm bool                          // 自動除外の画像を、まとめて削除してよいか確認中
+	s1ConfirmReset bool                          // 土台の「新規に生成」で、前回の結果を破棄してよいか確認中
+	masterTab      string                        // マスター・特徴の画面の内側のタブ（"" / "master": マスター、"gen": マスター生成）
+	th             *material.Theme
 
 	mu     sync.Mutex
 	root   string
@@ -64,15 +71,19 @@ type App struct {
 	list    widget.List
 	editors map[string]*widget.Editor
 	clicks  map[string]*widget.Clickable
-	bools   map[string]*widget.Bool
-	lists   map[string]*widget.List
+	// clickUsed: ボタンの状態を最後に使った描画の番号（古いものを捨てるため）
+	clickUsed map[string]uint64
+	// deferred: 次の描画の最初に行う操作（一覧の項目の削除など。描画の途中で一覧を変えないため）
+	deferred []func()
+	bools    map[string]*widget.Bool
+	lists    map[string]*widget.List
 
-	genTask, anaTask, instTask, s1Task, mTask *Task
-	ckpts                                     []string
-	localCkpts                                []string
-	localCkptsDir                             string
-	localCkptsAt                              time.Time
-	ckptFilter                                string
+	genTask, anaTask, instTask, s1Task, mTask, autoTask *Task
+	ckpts                                               []string
+	localCkpts                                          []string
+	localCkptsDir                                       string
+	localCkptsAt                                        time.Time
+	ckptFilter                                          string
 
 	images  map[string]*imgEntry
 	status  string
@@ -102,6 +113,7 @@ type App struct {
 	verifyLoaded bool
 	hwnd         uintptr
 	hwndAt       time.Time
+	winMu        sync.Mutex // 位置の保存（画面の処理と、ウィンドウのメッセージの処理から呼ぶ）
 	placeDone    bool
 	lastPlace    WinPlace
 	setMsg       string
@@ -117,6 +129,25 @@ type imgEntry struct {
 	op   paint.ImageOp
 	w, h int
 	ok   bool
+	used uint64 // 最後に使った画面の番号（古いものから捨てるため）
+}
+
+const (
+	maxFullImages = 6   // 原寸の画像（マスター・目視選別・ポップアップ）
+	maxThumbs     = 120 // 縮小したサムネイル（1 枚 1MB 弱）
+)
+
+// evictOldest: 上限を超えたら、いちばん長く使っていないものから捨てる
+func evictOldest(m map[string]*imgEntry, max int) {
+	for len(m) > max {
+		oldK, oldU := "", uint64(1<<63)
+		for k, e := range m {
+			if e.used < oldU {
+				oldK, oldU = k, e.used
+			}
+		}
+		delete(m, oldK)
+	}
 }
 
 func (a *App) invalidate() { a.win.Invalidate() }
@@ -218,12 +249,46 @@ func (a *App) click(key string) *widget.Clickable {
 	if a.clicks == nil {
 		a.clicks = map[string]*widget.Clickable{}
 	}
+	if a.clickUsed == nil {
+		a.clickUsed = map[string]uint64{}
+	}
+	a.clickUsed[key] = a.frameNo
 	c := a.clicks[key]
 	if c == nil {
 		c = &widget.Clickable{}
 		a.clicks[key] = c
 	}
 	return c
+}
+
+// later: 操作を、次の描画の最初に行う。ボタンの処理は、ページの組み立てが終わった後（描くとき）に呼ばれるため、
+// 組み立ての中で「押されたか」を見ても間に合わない。一覧の削除などは、これで行う
+func (a *App) later(fn func()) {
+	a.deferred = append(a.deferred, fn)
+	a.invalidate()
+}
+
+// runDeferred: later で頼まれた操作を行う（画面の処理の中で、描画の前に呼ぶ）
+func (a *App) runDeferred() {
+	fs := a.deferred
+	a.deferred = nil
+	for _, fn := range fs {
+		fn()
+	}
+}
+
+// pruneClicks: 長く描いていないボタンの状態を捨てる（画像ごとのボタンなどで、際限なく増えないように）
+func (a *App) pruneClicks() {
+	const keep = 3000 // 描画の回数（1 秒に 1 回以上は描くので、少なくとも数十分）
+	if a.frameNo%keep != 0 {
+		return
+	}
+	for k, u := range a.clickUsed {
+		if a.frameNo-u > keep {
+			delete(a.clickUsed, k)
+			delete(a.clicks, k)
+		}
+	}
 }
 
 func (a *App) boolw(key string, init bool) *widget.Bool {
@@ -280,8 +345,24 @@ func (a *App) colored(s string, c color.NRGBA) layout.Widget {
 	return func(gtx C) D {
 		l := trBody2(a.th, s)
 		l.Color = c
+		if c == colErr || c == colWarn { // エラー・警告は、選択してコピーできるように
+			l.State = a.selState("c:" + s)
+		}
 		return l.Layout(gtx)
 	}
+}
+
+// selState: 文字を選択（ドラッグ）して Ctrl+C でコピーできるようにする状態
+func (a *App) selState(key string) *widget.Selectable {
+	if a.sels == nil || len(a.sels) > 400 {
+		a.sels = map[string]*widget.Selectable{}
+	}
+	s := a.sels[key]
+	if s == nil {
+		s = &widget.Selectable{}
+		a.sels[key] = s
+	}
+	return s
 }
 
 func (a *App) button(key, text string) (layout.Widget, bool) {
@@ -379,18 +460,12 @@ func (a *App) loadImage(path string) *imgEntry {
 		a.images = map[string]*imgEntry{}
 	}
 	if e, ok := a.images[path]; ok {
+		e.used = a.frameNo
 		return e
 	}
-	e := &imgEntry{}
+	e := &imgEntry{used: a.frameNo}
 	a.images[path] = e
-	if len(a.images) > 12 { // 古いものを捨てる
-		for k := range a.images {
-			if k != path {
-				delete(a.images, k)
-				break
-			}
-		}
-	}
+	evictOldest(a.images, maxFullImages) // 原寸の画像は大きい（1 枚 4〜16MB）。いちばん長く使っていないものから捨てる
 	if err := checkImageSize(path); err != nil {
 		e.msg = err.Error()
 		return e

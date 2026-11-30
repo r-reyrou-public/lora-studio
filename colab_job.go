@@ -10,10 +10,56 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ランタイムを使っていると Colab に知らせるため、監視中に 1 分ごとにカーネルで動かす小さな処理
+func colabKeepAliveCode(jobDir string) string {
+	return "import os\np = " + strconv.Quote(jobDir+"/train.log") + "\nprint(os.path.getsize(p) if os.path.exists(p) else -1)"
+}
+
+// アップロードした runner.py を探して起動する。
+// Jupyter のファイル置き場（ルート）は環境によって違うため、決め打ちせずに探す。
+// 起動後 5 秒たっても終了していないことを確かめ、すぐ落ちた場合はエラー出力を返す。
+const colabBootPy = `import os, subprocess, sys, glob, time
+cands = ["/content/lorastudio_job", os.path.join(os.getcwd(), "lorastudio_job"), "/lorastudio_job",
+         os.path.expanduser("~/lorastudio_job"), "/root/lorastudio_job", "/datalab/lorastudio_job"]
+cands += glob.glob("/*/lorastudio_job") + glob.glob("/*/*/lorastudio_job")
+found = [d for d in dict.fromkeys(os.path.realpath(c) for c in cands) if os.path.isfile(os.path.join(d, "runner.py")) and os.path.isfile(os.path.join(d, "dataset.zip"))]
+if not found:
+    print("RUNNER_FAILED runner.py not found (cwd=%s)" % os.getcwd())
+else:
+    d = max(found, key=lambda x: os.path.getmtime(os.path.join(x, "runner.py")))
+    err = open(os.path.join(d, "boot.err"), "wb")
+    p = subprocess.Popen([sys.executable, "-u", os.path.join(d, "runner.py")], cwd=d, stdout=err, stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(5)
+    rc = p.poll()
+    if rc is not None and not os.path.exists(os.path.join(d, "status.json")):
+        err.close()
+        msg = open(os.path.join(d, "boot.err"), "rb").read()[-1500:].decode("utf-8", "replace")
+        print("RUNNER_FAILED exit=%s %s" % (rc, msg))
+    else:
+        print("RUNNER_LAUNCHED " + d)`
+
+// parseBootOutput は起動処理の出力から、作業フォルダかエラー内容を取り出す
+func parseBootOutput(out string) (dir, errMsg string) {
+	for _, ln := range strings.Split(out, "\n") {
+		ln = strings.TrimSpace(ln)
+		if rest, ok := strings.CutPrefix(ln, "RUNNER_LAUNCHED "); ok && strings.TrimSpace(rest) != "" {
+			return strings.TrimSpace(rest), ""
+		}
+	}
+	if i := strings.Index(out, "RUNNER_FAILED"); i >= 0 {
+		return "", strings.TrimSpace(out[i+len("RUNNER_FAILED"):])
+	}
+	if t := strings.TrimSpace(out); t != "" {
+		return "", Tf("起動の応答が想定と違います: %s", t)
+	}
+	return "", T("起動の応答がありませんでした")
+}
 
 const colabRunnerPy = `import json
 import os
@@ -141,16 +187,84 @@ def setup_ai_toolkit(env):
         lines = expand_requirements(req_src, skip_torch)
         req_flt.write_text("\n".join(lines) + "\n", encoding="utf-8")
         append_log(f"Installing ai-toolkit dependencies ({len(lines)} packages, preserving Colab CUDA PyTorch)...")
-        try:
-            if lines:
-                run_logged([sys.executable, "-m", "pip", "install", "-q", "--no-input", "-r", str(req_flt)], cwd=str(AI_DIR), env=env)
-        except RuntimeError as e:
-            append_log(f"Full requirements install failed ({e}); retrying without optional UI/media packages...")
-            skip_opt = skip_torch | {"gradio", "fastapi", "uvicorn", "torchcodec", "av", "librosa", "mutagen"}
-            lines2 = expand_requirements(req_src, skip_opt)
-            req_flt.write_text("\n".join(lines2) + "\n", encoding="utf-8")
-            run_logged([sys.executable, "-m", "pip", "install", "-q", "--no-input", "-r", str(req_flt)], cwd=str(AI_DIR), env=env)
+        append_log(f"Python {sys.version.split()[0]}")
+        pip = [sys.executable, "-m", "pip", "install", "-q", "--no-input", "--prefer-binary", "-r", str(req_flt)]
+        # ai-toolkit の固定版（例: scipy==1.12.0）は、Colab の新しい Python 向けの完成品が無く、
+        # その場で組み立てようとして失敗することがある。失敗した部品だけ、Colab に入っている版を使うか、
+        # 版の指定を外して完成品のある版を入れる（transformers などの必要な固定版は変えない）。
+        relax = set(BUILD_HEAVY)
+        skip_set = skip_torch
+        for attempt in range(1, 5):
+            log_start = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+            try:
+                if lines:
+                    run_logged(pip, cwd=str(AI_DIR), env=env)
+                break
+            except RuntimeError as e:
+                failed = failed_packages_from_log(log_start)
+                new = failed - relax if attempt > 1 else failed
+                if attempt >= 4 or (attempt > 1 and not new):
+                    raise
+                relax |= failed
+                if attempt >= 2:
+                    skip_set = skip_torch | {"gradio", "fastapi", "uvicorn", "torchcodec", "av", "librosa", "mutagen"}
+                append_log(f"Install attempt {attempt} failed ({e}); failed packages: {', '.join(sorted(failed)) or 'unknown'}. Retrying with relaxed versions for: {', '.join(sorted(relax))}")
+                lines, kept = [], []
+                for s in expand_requirements(req_src, skip_set):
+                    name = pkg_name(s)
+                    if name in relax:
+                        if is_installed(name):
+                            kept.append(name)
+                            continue
+                        s = unpin(s)
+                    lines.append(s)
+                if kept:
+                    append_log("Using Colab's preinstalled: " + ", ".join(sorted(kept)))
+                req_flt.write_text("\n".join(lines) + "\n", encoding="utf-8")
         DEPS_MARKER.write_text("ok\n", encoding="utf-8")
+
+# その場での組み立て（ビルド）が重く、古い固定版だと失敗しやすい部品。失敗したときだけ緩める
+BUILD_HEAVY = {"scipy", "numpy", "matplotlib", "pandas", "scikit-learn", "scikit-image"}
+
+def failed_packages_from_log(start=0):
+    # pip の「╰─> scipy」の行から、組み立てに失敗した部品の名前を取り出す
+    try:
+        tail = LOG_PATH.read_bytes()[start:][-40000:].decode("utf-8", "replace")
+    except Exception:
+        return set()
+    out = set()
+    for ln in tail.splitlines():
+        ln = ln.strip()
+        if ln.startswith("╰─>"):
+            name = ln[len("╰─>"):].strip().split()[0] if ln[len("╰─>"):].strip() else ""
+            if name and name.lower() not in ("no", "see"):
+                out.add(name.lower())
+        elif "Failed to build " in ln:
+            for n in ln.split("Failed to build ", 1)[1].replace(",", " ").split():
+                out.add(n.lower())
+    return out
+
+def pkg_name(spec):
+    s = spec.split(";")[0].strip()
+    if s.startswith("git+") or "://" in s:
+        return s.rsplit("#egg=", 1)[-1].strip().lower() if "#egg=" in s else s.lower()
+    for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "[", " @"):
+        s = s.split(sep)[0]
+    return s.strip().lower()
+
+def unpin(spec):
+    s = spec.strip()
+    if s.startswith("git+") or "://" in s or " @ " in s:
+        return s
+    return s.split(";")[0].split("==")[0].strip()
+
+def is_installed(name):
+    try:
+        from importlib import metadata
+        metadata.version(name)
+        return True
+    except Exception:
+        return False
 
 def main():
     try:
@@ -393,6 +507,9 @@ type ColabSnapshot struct {
 	Subscription    string
 	Specs           []ColabRuntimeSpec
 	RemoteRuntimes  []ColabRuntime
+	ListBusy        bool      // 一覧を取得中
+	ListAt          time.Time // 最後に一覧を取得した（失敗も含む）時刻。ゼロなら、まだ取得していない
+	ListErr         string    // 最後の取得の失敗の理由
 	LastTerm        *ColabTermReport
 	UnverifiedAlert bool
 	JobLogPath      string
@@ -425,6 +542,13 @@ type ColabManager struct {
 	subscription    string
 	specs           []ColabRuntimeSpec
 	remoteRuntimes  []ColabRuntime
+	listBusy        bool
+	progLogAt       time.Time // 学習の進み具合を、最後にログに出した時刻
+	progLogPct      int
+	progLogStep     int
+	jobSteps        int // いまの学習のステップ数（これと違う進み具合の行は、学習前の準備とみなす）
+	listAt          time.Time
+	listErr         string
 	lastTerm        *ColabTermReport
 	unverifiedAlert bool
 	activeWS        *Workspace
@@ -562,6 +686,9 @@ func (m *ColabManager) Snapshot() ColabSnapshot {
 		Subscription:    m.subscription,
 		Specs:           append([]ColabRuntimeSpec(nil), m.specs...),
 		RemoteRuntimes:  append([]ColabRuntime(nil), m.remoteRuntimes...),
+		ListBusy:        m.listBusy,
+		ListAt:          m.listAt,
+		ListErr:         m.listErr,
 		LastTerm:        termCopy,
 		UnverifiedAlert: m.unverifiedAlert,
 		JobLogPath:      m.jobLogPath,
@@ -613,6 +740,7 @@ func (m *ColabManager) RefreshSpecsAndSub() {
 		if lerr == nil {
 			m.remoteRuntimes = rts
 		}
+		m.listAt, m.listErr = time.Now(), ""
 		m.mu.Unlock()
 
 		if serr != nil {
@@ -631,19 +759,38 @@ func (m *ColabManager) RefreshSpecsAndSub() {
 }
 
 func (m *ColabManager) RefreshRuntimes() {
+	m.mu.Lock()
+	if m.listBusy { // 取得中に押されても、二重に送らない
+		m.mu.Unlock()
+		return
+	}
+	m.listBusy = true
+	m.mu.Unlock()
+	m.notify()
+	m.Logf("稼働ランタイム一覧を要求しています（GET v1beta/runtimes）...")
 	go func() {
 		defer handlePanic()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		rts, err := m.client().ListRuntimes(ctx)
+		m.mu.Lock()
+		m.listBusy = false
+		m.listAt = time.Now()
+		if err != nil {
+			m.listErr = err.Error()
+		} else {
+			m.listErr = ""
+			m.remoteRuntimes = rts
+		}
+		m.mu.Unlock()
 		if err != nil {
 			m.Logf("稼働ランタイム一覧の取得に失敗: %v", err)
-			return
+		} else {
+			m.Logf("稼働ランタイム一覧を取得しました: %d 件", len(rts))
+			for _, rt := range rts {
+				m.Logf("  - %s [%s / %s]", rt.Name, rt.RuntimeSpec.Accelerator, rt.RuntimeSpec.Shape)
+			}
 		}
-		m.mu.Lock()
-		m.remoteRuntimes = rts
-		m.mu.Unlock()
-		m.Logf("稼働中の Colab ランタイム: %d 件", len(rts))
 		m.notify()
 	}()
 }
@@ -712,6 +859,8 @@ func (m *ColabManager) StartJob(w *Workspace, name string, stage, steps int, gpu
 	m.gpu = gpu
 	m.shape = shape
 	m.startedAt = time.Now()
+	m.jobSteps = steps
+	m.progLogAt, m.progLogPct, m.progLogStep = time.Time{}, 0, 0
 	m.errMsg = ""
 	m.infoMsg = ""
 	m.lastTerm = nil
@@ -755,11 +904,15 @@ func collectTrainFiles(w *Workspace, stage int) []string {
 
 func (m *ColabManager) setPhase(phase, info string) {
 	m.mu.Lock()
+	changed := m.phase != phase
 	m.phase = phase
 	if info != "" {
 		m.infoMsg = info
 	}
 	m.mu.Unlock()
+	if changed && phase != "" { // 段階が変わったことを、ログに残す（いま何をしているかが分かるように）
+		m.Logf("段階: %s", colabPhaseLabel(phase))
+	}
 	m.notify()
 }
 
@@ -801,9 +954,46 @@ func (m *ColabManager) runJob(
 
 	// 1. ランタイム作成
 	spec := RuntimeSpecFromSelection(gpu, shape)
+	// 選んだ組み合わせが、このアカウントで使えなければ（例: L4 はハイメモリが無い）、同じ GPU の使える種類にする
+	if fixed, ok, note := fitEligibleSpec(ctx, cl, spec); ok && fixed != spec {
+		m.Logf("%s", note)
+		spec = fixed
+		shape = spec.Shape
+		m.mu.Lock()
+		m.shape = spec.Shape
+		m.mu.Unlock()
+	} else if !ok && note != "" {
+		m.mu.Lock()
+		m.phase = "error"
+		m.errMsg = note
+		m.mu.Unlock()
+		m.Logf("エラー: %s", note)
+		termReason = "ランタイム作成失敗"
+		return
+	}
 	m.Logf("Colab ランタイムを要求しています (%s / %s / %s)...", spec.Variant, spec.Accelerator, spec.Shape)
 	var err error
-	rt, err = cl.CreateRuntime(ctx, spec, "")
+	rt, err = cl.CreateRuntimeProgress(ctx, spec, "", func(d time.Duration) {
+		m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
+	})
+	// 空きが無いとき（NO_RUNTIMES）は、ブラウザの Colab と同じく、同じ GPU の別のメモリの種類（標準 ⇔ ハイメモリ）で、やり直す
+	if err != nil && isNoRuntimesErr(err) && ctx.Err() == nil {
+		for _, alt := range alternativeShapes(ctx, cl, spec) {
+			m.Logf("%s / %s に空きがありません。%s / %s で、やり直します...", spec.Accelerator, spec.Shape, alt.Accelerator, alt.Shape)
+			if rt, err = cl.CreateRuntimeProgress(ctx, alt, "", func(d time.Duration) {
+				m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
+			}); err == nil {
+				shape = alt.Shape
+				m.mu.Lock()
+				m.shape = alt.Shape
+				m.mu.Unlock()
+				break
+			}
+			if !isNoRuntimesErr(err) || ctx.Err() != nil {
+				break
+			}
+		}
+	}
 	if err != nil {
 		m.mu.Lock()
 		m.phase = "error"
@@ -877,19 +1067,20 @@ func (m *ColabManager) runJob(
 		m.failJob(&termReason, "Jupyter カーネル起動失敗: %v", err)
 		return
 	}
-	bootPy := `import os, subprocess, sys, pathlib
-p = pathlib.Path("/content/lorastudio_job/runner.py")
-if not p.exists():
-    p = pathlib.Path("lorastudio_job/runner.py")
-subprocess.Popen([sys.executable, "-u", str(p)], cwd=str(p.parent), start_new_session=True)
-print("RUNNER_LAUNCHED")`
-	if out, err := jc.ExecKernelCode(ctx, k.ID, bootPy); err != nil {
+	out, err := jc.ExecKernelCode(ctx, k.ID, colabBootPy)
+	if err != nil {
 		m.failJob(&termReason, "ランナー起動コマンド失敗: %v", err)
 		return
-	} else if !strings.Contains(out, "RUNNER_LAUNCHED") {
-		m.Logf("ランナー起動応答: %s", strings.TrimSpace(out))
 	}
-	_ = jc.DeleteKernel(ctx, k.ID)
+	remoteJobDir, bootErr := parseBootOutput(out)
+	if bootErr != "" {
+		m.failJob(&termReason, "Colab 上で学習ランナーを起動できませんでした: %s", bootErr)
+		return
+	}
+	m.Logf("Colab 上の作業フォルダ: %s", remoteJobDir)
+	// カーネルは閉じない。Colab はカーネルの動きでランタイムの生存を判断するため、
+	// 閉じると「使われていない」とみなされ、学習の途中でランタイムを回収されてしまう。
+	kernelID := k.ID
 
 	w.S.Stage = Tf("train%d", stage)
 	_ = w.Save()
@@ -903,6 +1094,13 @@ print("RUNNER_LAUNCHED")`
 	var remoteErr string
 	var stopFlagSent bool
 	var stopSentAt time.Time
+	lastLogData, lastBeat, watchStart := time.Now(), time.Now(), time.Now() // 生存の知らせ（ログが止まって見えても、動いていると分かるように）
+	lastKeep := time.Now()                                                  // カーネルで最後に処理を動かした時刻（ランタイムの回収を防ぐ）
+	var failSince, lastFailLog time.Time                                    // Colab へ届かなくなった時刻・最後にその旨を書いた時刻
+	var lastGoneCheck time.Time
+	gotAnyLog := false
+	warnedNoLog := false
+	kernelOK := true
 
 	for {
 		m.mu.Lock()
@@ -943,6 +1141,13 @@ print("RUNNER_LAUNCHED")`
 
 		// ログ差分取得
 		chunk, nextOff, reset, lerr := jc.ReadFileRange(ctx, "lorastudio_job/train.log", logOffset)
+		// 学習ログがまだ無い（404）は正常。それ以外の失敗は記録する（黙って続けない）
+		// ただし、ランタイムが回収された後も 404 になり得るので、カーネルの応答と合わせて判断する
+		logReadOK := lerr == nil || IsNotFoundErr(lerr)
+		if !logReadOK && time.Since(lastFailLog) >= 2*time.Minute {
+			lastFailLog = time.Now()
+			m.Logf("Colab の学習ログを読めません: %v", lerr)
+		}
 		if lerr != nil {
 			if isTokenAuthErr(lerr) {
 				if nrt, rerr := cl.GetRuntime(ctx, rt.Name); rerr == nil && nrt.ConnectionInfo.Token != "" {
@@ -966,6 +1171,59 @@ print("RUNNER_LAUNCHED")`
 			}
 			logOffset = nextOff
 			tailCarry = m.emitTrainChunkLines(tailCarry + string(chunk))
+			lastLogData = time.Now()
+			gotAnyLog = true
+		}
+		if !gotAnyLog && !warnedNoLog && time.Since(watchStart) >= 5*time.Minute {
+			warnedNoLog = true
+			m.Logf("注意: 学習ランナーを起動して 5 分たちましたが、Colab 側の学習ログがまだ 1 行も届いていません")
+		}
+		// 1 分ごとにカーネルで小さな処理を動かす（Colab にランタイムを使っていると知らせる）
+		if time.Since(lastKeep) >= time.Minute {
+			lastKeep = time.Now()
+			kctx, kcancel := context.WithTimeout(ctx, 40*time.Second)
+			_, kerr := jc.ExecKernelCode(kctx, kernelID, colabKeepAliveCode(remoteJobDir))
+			kcancel()
+			kernelOK = kerr == nil
+			if kerr != nil {
+				if nk, serr := jc.StartKernel(ctx); serr == nil {
+					kernelID = nk.ID
+					kernelOK = true
+					m.Logf("Colab のカーネルに応答がないため、作り直しました（%v）", kerr)
+				} else if time.Since(lastFailLog) >= 2*time.Minute {
+					lastFailLog = time.Now()
+					m.Logf("Colab のカーネルに応答がありません: %v", kerr)
+				}
+			}
+		}
+		// 届かない状態が続けば、ランタイムが回収されていないか確かめる（黙って待ち続けない）
+		if logReadOK && kernelOK {
+			if !failSince.IsZero() {
+				m.Logf("Colab に、また届くようになりました（%s 途切れていました）", fmtDur(time.Since(failSince)))
+				failSince = time.Time{}
+			}
+		} else {
+			if failSince.IsZero() {
+				failSince = time.Now()
+			}
+			if time.Since(failSince) >= 3*time.Minute && time.Since(lastGoneCheck) >= 2*time.Minute {
+				lastGoneCheck = time.Now()
+				if _, gerr := cl.GetRuntime(ctx, rt.Name); IsNotFoundErr(gerr) {
+					m.failJob(&termReason, "Colab がランタイムを終了していました（%s 前から届いていません）。Colab 側の使用時間の上限か、使われていないとみなされた可能性があります", fmtDur(time.Since(failSince)))
+					break
+				}
+			}
+			if time.Since(failSince) >= 20*time.Minute {
+				m.failJob(&termReason, "Colab のランタイムに %s 届かないため、監視をやめます", fmtDur(time.Since(failSince)))
+				break
+			}
+		}
+		if time.Since(lastBeat) >= 2*time.Minute { // 2 分ごとに、動いていることと、いまの段階を知らせる
+			lastBeat = time.Now()
+			m.mu.Lock()
+			ph := m.phase
+			m.mu.Unlock()
+			m.Logf("監視中: %s（開始から %s、学習ログの最終更新は %s）", colabPhaseLabel(ph), fmtDur(time.Since(watchStart)), agoText(time.Since(lastLogData)))
 		}
 
 		// status.json 確認
@@ -1072,8 +1330,29 @@ func (m *ColabManager) emitTrainChunkLines(text string) string {
 		if ln == "" {
 			continue
 		}
-		if strings.Contains(ln, "it/s") || strings.Contains(ln, "s/it") ||
-			strings.Contains(ln, "GPU:") || strings.Contains(ln, "Dataset") ||
+		// 学習の進み具合（tqdm の行）は、毎回出すと多すぎるため、1 分ごと・10% ごとにまとめて出す
+		if mm := progRe.FindStringSubmatch(ln); mm != nil {
+			step, _ := strconv.Atoi(mm[1])
+			total, _ := strconv.Atoi(mm[2])
+			m.mu.Lock()
+			jobSteps := m.jobSteps
+			m.mu.Unlock()
+			if jobSteps > 0 && total != jobSteps { // 画像の読み込み・キャッシュ作成などの進み具合。終わったときだけ出す
+				if step == total {
+					m.Logf("学習の準備: %d / %d 件 完了（%s）", step, total, mm[3])
+				}
+				continue
+			}
+			if total > 0 && m.shouldLogProgress(step, total) {
+				msg := Tf("学習: %d / %d ステップ（%d%%）  経過 %s  残り %s", step, total, step*100/total, mm[3], mm[4])
+				if mm[8] != "" {
+					msg += "  loss " + mm[8]
+				}
+				m.Logf("%s", msg)
+			}
+			continue
+		}
+		if strings.Contains(ln, "GPU:") || strings.Contains(ln, "Dataset") ||
 			strings.Contains(ln, "Training") || strings.Contains(ln, "Cloning") ||
 			strings.Contains(ln, "Installing") || strings.Contains(ln, "Error") ||
 			strings.Contains(ln, "Traceback") || strings.Contains(ln, "Saved") {
@@ -1274,6 +1553,7 @@ func (m *ColabManager) ManualTerminateRuntime(runtimeName string, conn ColabConn
 		if err == nil {
 			m.mu.Lock()
 			m.remoteRuntimes = rts
+			m.listAt, m.listErr = time.Now(), ""
 			m.mu.Unlock()
 			m.notify()
 		}
@@ -1419,4 +1699,75 @@ func colabCLI(args []string, stopMode bool) int {
 	}
 	_ = saveColabActiveRecord(nil)
 	return 0
+}
+
+// isNoRuntimesErr: GPU の空きが無い（NO_RUNTIMES / resource_exhausted）エラーか
+func isNoRuntimesErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	e := err.Error()
+	return strings.Contains(e, "NO_RUNTIMES") || strings.Contains(e, "resource_exhausted")
+}
+
+// alternativeShapes: 同じ GPU で、使える（eligible な）別のメモリの種類
+func alternativeShapes(ctx context.Context, cl *ColabClient, spec ColabRuntimeKey) []ColabRuntimeKey {
+	specs, err := cl.ListRuntimeSpecs(ctx)
+	if err != nil {
+		return nil
+	}
+	var out []ColabRuntimeKey
+	for _, sp := range specs {
+		k := sp.Key
+		if sp.Eligible && k.Variant == spec.Variant && k.Accelerator == spec.Accelerator && k.Shape != spec.Shape {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// fitEligibleSpec: 選んだ GPU とメモリの種類が使えるかを確かめ、使えなければ、同じ GPU の使える種類に直す。
+// ok=false で note があれば、その GPU 自体が使えない。一覧を取れないときは、そのまま（ok=true）
+func fitEligibleSpec(ctx context.Context, cl *ColabClient, spec ColabRuntimeKey) (ColabRuntimeKey, bool, string) {
+	specs, err := cl.ListRuntimeSpecs(ctx)
+	if err != nil || len(specs) == 0 {
+		return spec, true, ""
+	}
+	var same []ColabRuntimeKey
+	for _, sp := range specs {
+		if !sp.Eligible || sp.Key.Variant != spec.Variant || sp.Key.Accelerator != spec.Accelerator {
+			continue
+		}
+		if sp.Key.Shape == spec.Shape {
+			return spec, true, ""
+		}
+		same = append(same, sp.Key)
+	}
+	if len(same) > 0 {
+		return same[0], true, Tf("%s では %s を使えないため、%s にします", spec.Accelerator, spec.Shape, same[0].Shape)
+	}
+	return spec, false, Tf("%s は、このアカウントでは使えません（学習画面で、別の GPU を選んでください）", spec.Accelerator)
+}
+
+// shouldLogProgress: 学習の進み具合を、ログに出すか（1 分ごと、10% ごと、最後）
+func (m *ColabManager) shouldLogProgress(step, total int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pct := step * 100 / total
+	if step == total || time.Since(m.progLogAt) >= time.Minute || pct/10 > m.progLogPct/10 {
+		if step == m.progLogStep {
+			return false
+		}
+		m.progLogAt, m.progLogPct, m.progLogStep = time.Now(), pct, step
+		return true
+	}
+	return false
+}
+
+// agoText: 「n 分前」の表示。1 秒未満は「たった今」
+func agoText(d time.Duration) string {
+	if d < time.Second {
+		return T("たった今")
+	}
+	return Tf("%s 前", fmtDur(d))
 }
