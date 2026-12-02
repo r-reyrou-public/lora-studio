@@ -148,6 +148,7 @@ func download(u, dest, wantSHA string, log func(string)) error {
 		}
 		if err != nil {
 			f.Close()
+			os.Remove(tmp) // 途中までのファイルを残さない
 			return err
 		}
 	}
@@ -171,9 +172,11 @@ func runLogged(log func(string), name string, args ...string) error {
 		return err
 	}
 	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 64<<10), 8<<20) // 既定の 64KB だと、長い行で読み取りが止まり、Wait が終わらなくなる
 	for sc.Scan() {
 		log(sc.Text())
 	}
+	_, _ = io.Copy(io.Discard, out) // 読み切れなかった分を捨てて、子プロセスを詰まらせない
 	return cmd.Wait()
 }
 
@@ -187,7 +190,10 @@ func (t *TaggerEnv) TagTask(paths []string, gpu bool, task *Task, progress func(
 	if task != nil && task.WaitIfPaused() {
 		return nil, nil
 	}
-	tmp, _ := os.MkdirTemp("", "tagger")
+	tmp, terr := os.MkdirTemp("", "tagger")
+	if terr != nil {
+		return nil, terr
+	}
 	defer os.RemoveAll(tmp)
 	in := filepath.Join(tmp, "in.json")
 	outp := filepath.Join(tmp, "out.json")
@@ -223,7 +229,7 @@ func (t *TaggerEnv) TagTask(paths []string, gpu bool, task *Task, progress func(
 					return
 				case <-tk.C:
 					if task.Cancelled() {
-						_ = cmd.Process.Kill()
+						killTree(cmd)
 						return
 					}
 				}
@@ -231,6 +237,7 @@ func (t *TaggerEnv) TagTask(paths []string, gpu bool, task *Task, progress func(
 		}()
 	}
 	sc := bufio.NewScanner(so)
+	sc.Buffer(make([]byte, 64<<10), 256<<20) // 結果は 1 行の JSON で返る。画像が多いと 64KB を超える
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if (line == "PAUSED" || line == "RESUMED") && task != nil {

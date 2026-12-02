@@ -55,7 +55,11 @@ type App struct {
 	autoConfirm    bool                          // 「自動で進める」の確認中
 	autoDelConfirm bool                          // 自動除外の画像を、まとめて削除してよいか確認中
 	s1ConfirmReset bool                          // 土台の「新規に生成」で、前回の結果を破棄してよいか確認中
-	masterTab      string                        // マスター・特徴の画面の内側のタブ（"" / "master": マスター、"gen": マスター生成）
+	discardConfirm bool
+	discardFor     string         // 確認を出したプロジェクトのフォルダ                          // 作成の途中の成果を、全部破棄してよいか確認中
+	discardInfo    DiscardSummary // その確認で表示する、消すものの数
+	discardBusy    atomic.Bool    // 破棄の実行中
+	masterTab      string         // マスター・特徴の画面の内側のタブ（"" / "master": マスター、"gen": マスター生成）
 	th             *material.Theme
 
 	mu     sync.Mutex
@@ -75,6 +79,7 @@ type App struct {
 	clickUsed map[string]uint64
 	// deferred: 次の描画の最初に行う操作（一覧の項目の削除など。描画の途中で一覧を変えないため）
 	deferred []func()
+	deferMu  sync.Mutex // later は、作業の goroutine からも呼ばれる
 	bools    map[string]*widget.Bool
 	lists    map[string]*widget.List
 
@@ -101,7 +106,7 @@ type App struct {
 	trigCache    []string
 	trigAt       time.Time
 	trigRoot     string
-	pickBusy     bool
+	pickBusy     atomic.Bool
 	deployBusy   atomic.Bool
 	baseBusy     atomic.Bool
 	trBusy       atomic.Bool
@@ -130,6 +135,34 @@ type imgEntry struct {
 	w, h int
 	ok   bool
 	used uint64 // 最後に使った画面の番号（古いものから捨てるため）
+	// 読み込んだときのファイルの更新時刻・大きさ。同じ名前で作り直された画像を、読み直すため
+	mt  time.Time
+	sz  int64
+	chk time.Time // 最後にファイルを確かめた時刻
+}
+
+// stampEntry: 読み込む前に、ファイルの更新時刻と大きさを控える
+func stampEntry(e *imgEntry, path string) {
+	e.chk = time.Now()
+	e.mt, e.sz = fileStamp(path)
+}
+
+func fileStamp(path string) (time.Time, int64) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}, -1
+	}
+	return fi.ModTime(), fi.Size()
+}
+
+// entryFresh: キャッシュの画像が、いまのファイルと同じか（確かめるのは、2 秒に 1 回まで）
+func entryFresh(e *imgEntry, path string) bool {
+	if time.Since(e.chk) < 2*time.Second {
+		return true
+	}
+	e.chk = time.Now()
+	mt, sz := fileStamp(path)
+	return mt.Equal(e.mt) && sz == e.sz
 }
 
 const (
@@ -264,14 +297,18 @@ func (a *App) click(key string) *widget.Clickable {
 // later: 操作を、次の描画の最初に行う。ボタンの処理は、ページの組み立てが終わった後（描くとき）に呼ばれるため、
 // 組み立ての中で「押されたか」を見ても間に合わない。一覧の削除などは、これで行う
 func (a *App) later(fn func()) {
+	a.deferMu.Lock()
 	a.deferred = append(a.deferred, fn)
+	a.deferMu.Unlock()
 	a.invalidate()
 }
 
 // runDeferred: later で頼まれた操作を行う（画面の処理の中で、描画の前に呼ぶ）
 func (a *App) runDeferred() {
+	a.deferMu.Lock()
 	fs := a.deferred
 	a.deferred = nil
+	a.deferMu.Unlock()
 	for _, fn := range fs {
 		fn()
 	}
@@ -459,11 +496,12 @@ func (a *App) loadImage(path string) *imgEntry {
 	if a.images == nil {
 		a.images = map[string]*imgEntry{}
 	}
-	if e, ok := a.images[path]; ok {
+	if e, ok := a.images[path]; ok && entryFresh(e, path) {
 		e.used = a.frameNo
 		return e
 	}
 	e := &imgEntry{used: a.frameNo}
+	stampEntry(e, path)
 	a.images[path] = e
 	evictOldest(a.images, maxFullImages) // 原寸の画像は大きい（1 枚 4〜16MB）。いちばん長く使っていないものから捨てる
 	if err := checkImageSize(path); err != nil {

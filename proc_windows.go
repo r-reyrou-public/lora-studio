@@ -2,6 +2,7 @@ package main
 
 import (
 	"os/exec"
+	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -35,4 +36,16 @@ func freeDiskGB(path string) float64 {
 		return -1
 	}
 	return float64(free) / (1 << 30)
+}
+
+// killTree: 子プロセスと、その子孫をまとめて止める（Python が起動した別のプロセスを残さない）
+func killTree(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	k := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	hideWindow(k)
+	if err := k.Run(); err != nil {
+		_ = cmd.Process.Kill()
+	}
 }

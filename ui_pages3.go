@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gioui.org/f32"
@@ -95,20 +96,33 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 		backendWidgets = append(backendWidgets, a.colored(Tf("選択中モデル案内: %s (推奨 GPU: %s)", selPreset.Note, selPreset.RecommendGPU), colGray))
 	}
 	if selPreset.NeedHFToken {
-		st, _ := LoadColabAuth()
-		if strings.TrimSpace(st.HFToken) == "" {
+		if !hfTokenSet() {
 			backendWidgets = append(backendWidgets, a.colored("注意: このモデルは Hugging Face の利用規約同意と HF トークン設定が必要です（「Colab・ログ」画面で設定できます）。", colWarn))
 		}
 	}
 	if curPreset == "custom" {
+		// カスタムのときは、学習に使うモデルを入れる欄を、選んだすぐ下に出す（下の設定の中に埋もれて、見つけにくかった）
 		backendWidgets = append(backendWidgets,
-			vgap(4),
-			a.label("カスタムモデルのアーキテクチャ:"),
+			vgap(6),
+			a.colored("▼ カスタムモデルの指定（学習に使うモデルを、ここで入力します）", colAccent),
+			a.label("1. アーキテクチャ（モデルの種類）:"),
 			a.choice("t.arch", tr.ModelArch, [][2]string{{"anima", "Anima"}, {"flux", "FLUX"}, {"sdxl", "SDXL"}, {"qwen_image", "Qwen-Image"}}, func(v string) {
 				tr.ModelArch = v
 				_ = w.Save()
 			}),
+			vgap(4),
+			a.label("2. 学習に使うモデル:"),
+			a.pathField("モデル", "t.base", &tr.BaseModel, "例: circlestone-labs/Anima-Base-v1.0-Diffusers", "Diffusers 形式のモデルのフォルダを選ぶ"),
+			a.colored("Hugging Face の「所有者/モデル名」を入力するか、右のフォルダのボタンで、ローカルの Diffusers 形式のフォルダ（model_index.json があるフォルダ）を選びます。画像生成用のチェックポイント（.safetensors 1 個）は使えません。", colGray),
 		)
+		if msg := customModelWarning(tr.BaseModel, tr.Backend); msg != "" {
+			backendWidgets = append(backendWidgets, a.colored(msg, colWarn))
+		}
+		backendWidgets = append(backendWidgets, a.btnW("t.base.save", "このモデルで保存", func() {
+			tr.BaseModel = strings.TrimSpace(tr.BaseModel)
+			_ = w.Save()
+			a.setStatus("学習に使うモデルを保存しました: %s", tr.BaseModel)
+		}))
 	}
 	if tr.Backend == "colab" {
 		authTxt, authCol := colabAuthStatusText(a.set)
@@ -126,6 +140,11 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 	var items []layout.Widget
 	items = append(items, a.targetGenModelCard("tr", p))
 	pl := p.BlockPlan()
+	// ベースモデルは、プリセットで決まる（変えるときは「カスタム指定」を選び、上の欄で入力する）
+	baseModelRow := a.label(Tf("ベースモデル: %s（選んだ学習モデルで決まります。別のモデルを使うときは、上で「カスタム指定（任意モデル）」を選んでください）", firstNonEmpty(tr.BaseModel, "-")))
+	if curPreset == "custom" {
+		baseModelRow = a.label(Tf("ベースモデル: %s（上の「カスタムモデルの指定」で変えられます）", firstNonEmpty(tr.BaseModel, "未指定")))
+	}
 	settingWidgets := append([]layout.Widget{}, backendWidgets...)
 	settingWidgets = append(settingWidgets,
 		vgap(6),
@@ -138,7 +157,7 @@ func (a *App) pageTrain(gtx C) []layout.Widget {
 		a.floatField("学習率 lr", "t.lr", &tr.LR),
 		a.intField("rank", "t.rank", &tr.Rank),
 		a.intField("alpha", "t.alpha", &tr.Alpha),
-		a.field("ベースモデル", "t.base", &tr.BaseModel, "", 1),
+		baseModelRow,
 		a.intField("学習の土台の、DiT のブロック数（0 なら、ベースモデルから決める。Anima-Base = 28）", "t.blocks", &tr.Blocks),
 		a.colored(Tf("現在の判定: %d ブロック。生成に使うチェックポイントと、この数が同じだと、LoRA が正しく効きます（違うと、ブロックの番号がずれます）。拡張版（40・52 ブロック）を土台に学習する場合は、その数を入れてください", p.TrainBlocks()), colGray),
 		a.colored("学習用のベースモデルです（ai-toolkit が読み込む、Hugging Face 上のモデル名）。画像生成用のチェックポイントとは、別のものです。", colGray),
@@ -242,7 +261,12 @@ func (a *App) trainBlock(title, name string, stage, steps int) layout.Widget {
 			}
 		}
 	}
-	if colabAlive {
+	if snap := a.colab.Snapshot(); colabAlive && snap.RuntimeName == "" && (snap.Phase == "waiting_gpu" || snap.Phase == "creating_runtime") {
+		ws = append(ws, a.btnColorW("tr.cbwait."+name, "GPU の空き待ちをやめる", colErr, func() {
+			a.colab.ManualStopJob(true)
+			a.setStatus("GPU の空き待ちをやめました")
+		}))
+	} else if colabAlive {
 		ws = append(ws, a.row(
 			a.btnW("tr.cbstop."+name, "手動終了コマンドを送信（保存済み回収して 3重終了）", func() {
 				a.colab.ManualStopJob(true)
@@ -341,6 +365,9 @@ func (a *App) launchTrain(name string, stage, steps int) error {
 		}
 		a.setStatus("Colab 学習を開始しました: %s（%d ステップ / %s）", name, steps, gpu)
 		return nil
+	}
+	if w.TrainingAliveNow(name) { // データセットを作り直す前に確かめる（動いている学習の入力を、消さないため）
+		return Te("この名前の学習が、すでに動いています（%s）。止めてから、始めてください", name)
 	}
 	files := a.trainFiles(stage)
 	c := NewComfy(w.P.ComfyURL)
@@ -623,4 +650,22 @@ func registerLoraManager(c *Comfy, files []string, words []string) error {
 		}
 	}
 	return scan()
+}
+
+var hfTokCache struct {
+	sync.Mutex
+	at  time.Time
+	set bool
+}
+
+// hfTokenSet: Hugging Face のトークンが設定済みか。画面の描画のたびにファイルを読まないよう、3 秒使い回す
+func hfTokenSet() bool {
+	hfTokCache.Lock()
+	defer hfTokCache.Unlock()
+	if time.Since(hfTokCache.at) > 3*time.Second {
+		st, _ := LoadColabAuth()
+		hfTokCache.set = strings.TrimSpace(st.HFToken) != ""
+		hfTokCache.at = time.Now()
+	}
+	return hfTokCache.set
 }

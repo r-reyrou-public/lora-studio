@@ -356,12 +356,33 @@ func (c *ColabClient) CreateRuntime(ctx context.Context, spec ColabRuntimeKey, r
 
 // CreateRuntimeProgress: progress には、割り当てを待っている時間を 1 分ごとに知らせる
 func (c *ColabClient) CreateRuntimeProgress(ctx context.Context, spec ColabRuntimeKey, runtimeID string, progress func(waited time.Duration)) (ColabRuntime, error) {
-	// 仕様（runtimes.create）: 状態を問い合わせる operations の窓口は無い。runtimeId を自分で決めて頼み、
-	// runtimes.get でできたかを確かめる。作成の要求を何度も送ると、割り当ての処理に干渉するため、送り直さない
 	if strings.TrimSpace(runtimeID) == "" {
 		runtimeID = newRuntimeID()
 	}
 	runtimeID = strings.TrimSpace(runtimeID)
+	refused := false
+	rt, err := c.createRuntimeBody(ctx, spec, runtimeID, progress, &refused)
+	if err == nil {
+		if rt.Name == "" { // 応答に名前が無くても、あとで終了できるように、決めた ID から補う
+			rt.Name = "runtimes/" + runtimeID
+		}
+		return rt, nil
+	}
+	// Colab が「作らない」と答えたのではない失敗（待ちを中止した・通信が切れた・時間切れ など）では、
+	// 要求がすでに届いて、あとからランタイムができているかもしれない。計算単位を使い続けないよう、消しておく
+	// （無ければ、allowMissing で何も起きない）
+	if !refused {
+		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		_ = c.DeleteRuntime(dctx, "runtimes/"+runtimeID)
+		cancel()
+	}
+	return ColabRuntime{}, err
+}
+
+// createRuntimeBody: refused には、Colab が作成を断った（空きなし・権限なし・不正な要求）ときに true を入れる
+func (c *ColabClient) createRuntimeBody(ctx context.Context, spec ColabRuntimeKey, runtimeID string, progress func(waited time.Duration), refused *bool) (ColabRuntime, error) {
+	// 仕様（runtimes.create）: 状態を問い合わせる operations の窓口は無い。runtimeId を自分で決めて頼み、
+	// runtimes.get でできたかを確かめる。作成の要求を何度も送ると、割り当ての処理に干渉するため、送り直さない
 	q := url.Values{"requestId": {newUUIDv4()}, "runtimeId": {runtimeID}}
 	path := "v1beta/runtimes?" + q.Encode()
 	// 作るときに送るのは runtimeSpec だけ（空の connectionInfo を送ると、400 INVALID_ARGUMENT になる）
@@ -390,6 +411,9 @@ func (c *ColabClient) CreateRuntimeProgress(ctx context.Context, spec ColabRunti
 	result := func(op ColabOperation) (ColabRuntime, bool, error) {
 		if op.Error != nil {
 			reason := extractErrorReason(op.Error.Details)
+			if op.Error.Code != 6 {
+				*refused = true
+			}
 			if op.Error.Code == 9 { // FAILED_PRECONDITION
 				return ColabRuntime{}, true, Te("選択した GPU/TPU (%s) の割り当てに空きがないか権限がありません (%s: %s)", spec.Accelerator, reason, op.Error.Message)
 			}
@@ -411,6 +435,10 @@ func (c *ColabClient) CreateRuntimeProgress(ctx context.Context, spec ColabRunti
 
 	op, err := post()
 	if err != nil {
+		var he *colabHTTPError
+		if errors.As(err, &he) && he.StatusCode >= 400 && he.StatusCode < 500 && he.StatusCode != http.StatusRequestTimeout && he.StatusCode != http.StatusTooManyRequests {
+			*refused = true // 要求そのものが断られた
+		}
 		return ColabRuntime{}, err
 	}
 	if rt, done, err := result(op); done || err != nil {
@@ -731,7 +759,14 @@ func (j *JupyterClient) DownloadFile(ctx context.Context, remotePath, localPath 
 	if err != nil {
 		return err
 	}
-	resp, err := j.httpClient().Do(req)
+	// 大きなファイルは、60 秒の全体の制限（既定のクライアント）では、途中で切れる。時間は呼び出し側の ctx で決める
+	hc := &http.Client{}
+	if j.HTTP != nil {
+		cp := *j.HTTP
+		cp.Timeout = 0
+		hc = &cp
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return err
 	}
@@ -853,6 +888,16 @@ func (j *JupyterClient) ExecKernelCode(ctx context.Context, kernelID, code strin
 		return "", err
 	}
 	defer ws.Close()
+	// 中止（ctx）されたら、読み待ちの接続を閉じて、すぐ戻る（締め切りだけでは、最大 60 秒ぶら下がる）
+	wsDone := make(chan struct{})
+	defer close(wsDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ws.Close()
+		case <-wsDone:
+		}
+	}()
 
 	if dl, ok := ctx.Deadline(); ok {
 		_ = ws.SetDeadline(dl)
@@ -1202,6 +1247,11 @@ if p.exists():
 				pctx, pc := context.WithTimeout(ctx, 5*time.Second)
 				code, perr := pj.CheckStatus(pctx)
 				pc()
+				if perr != nil && ctx.Err() != nil { // こちらの時間切れ。「止まっていた」とは言えない
+					proxyDown = false
+					proxyMsg = "旧プロキシの確認が時間切れになりました（止まったかどうか未確認）"
+					break
+				}
 				if !(perr == nil && code == http.StatusOK) {
 					proxyDown = true
 					proxyMsg = "旧プロキシ疎通断絶を確認"

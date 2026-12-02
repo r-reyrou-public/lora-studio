@@ -6,6 +6,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 	"golang.org/x/exp/shiny/materialdesign/icons"
+	"strings"
 )
 
 var folderIcon = func() *widget.Icon {
@@ -42,19 +43,19 @@ func (a *App) pathField(label, key string, val *string, hint, dialogTitle string
 	}
 	e := a.editor(key, *val, true)
 	if e.Text() != *val {
-		*val = e.Text()
+		*val = strings.Trim(strings.TrimSpace(e.Text()), "\"") // エクスプローラーの「パスのコピー」は、引用符で囲まれる
 	}
 	btn := a.click(key + ".browse")
 	return func(gtx C) D {
 		for btn.Clicked(gtx) {
-			if a.pickBusy { // ダイアログが開いている間は、重ねて開かない
+			if a.pickBusy.Load() { // ダイアログが開いている間は、重ねて開かない
 				continue
 			}
-			a.pickBusy = true
+			a.pickBusy.Store(true)
 			start := *val
 			go func() {
 				defer handlePanic()
-				defer func() { a.pickBusy = false; a.invalidate() }()
+				defer func() { a.pickBusy.Store(false); a.invalidate() }()
 				if p := pickFolderFrom(dialogTitle, start); p != "" {
 					a.putPicked(key, p)
 				}

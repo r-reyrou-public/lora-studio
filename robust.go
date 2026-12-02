@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -257,8 +258,10 @@ func ReadTrainProgress(logPath string) TrainProgress {
 	}
 	s = strings.ReplaceAll(s, "\r", "\n")
 	lines := strings.Split(s, "\n")
+	progPos := -1 // 最後の進み具合の行の位置
 	for i := len(lines) - 1; i >= 0 && i > len(lines)-80; i-- {
 		if m := progLineRe.FindStringSubmatch(lines[i]); m != nil {
+			progPos = strings.LastIndex(s, lines[i])
 			tp.Step, _ = strconv.Atoi(m[1])
 			tp.Total, _ = strconv.Atoi(m[2])
 			tp.Elapsed, tp.Remain = m[3], m[4]
@@ -272,7 +275,9 @@ func ReadTrainProgress(logPath string) TrainProgress {
 			break
 		}
 	}
-	if strings.Contains(s, "Traceback (most recent call last)") && tp.Step < tp.Total {
+	// 進み具合の行より「あとに」エラーが出ていれば、止まったとみなす。進み具合が出る前（モデルの読み込み中など）に
+	// 落ちた場合（Total = 0）も含める。学習の途中で出る、無害な警告の Traceback では、エラーにしない
+	if tb := strings.LastIndex(s, "Traceback (most recent call last)"); tb >= 0 && tb > progPos && !(tp.Total > 0 && tp.Step >= tp.Total) {
 		tp.Err = "学習がエラーで止まりました。ログを確認してください"
 	}
 	if tp.Total > 0 && tp.Step >= tp.Total {
@@ -365,14 +370,18 @@ func ReadLossSeries(logPath string, maxPts int) []float64 {
 		}
 	}
 	if maxPts > 0 && len(out) > maxPts {
-		k := len(out) / maxPts
+		k := (len(out) + maxPts - 1) / maxPts // 切り上げ（切り捨てだと、199 点・上限 100 点で間引かれない）
 		var o2 []float64
-		for i := 0; i+k <= len(out); i += k {
+		for i := 0; i < len(out); i += k {
+			end := i + k
+			if end > len(out) {
+				end = len(out) // 最後の端数も、1 点にする
+			}
 			sum := 0.0
-			for _, v := range out[i : i+k] {
+			for _, v := range out[i:end] {
 				sum += v
 			}
-			o2 = append(o2, sum/float64(k))
+			o2 = append(o2, sum/float64(end-i))
 		}
 		out = o2
 	}
@@ -399,7 +408,46 @@ func pidIsPython(pid int) bool {
 		return false
 	}
 	line := strings.ToLower(strings.TrimSpace(string(out)))
-	return strings.HasPrefix(line, `"python`)
+	if !strings.HasPrefix(line, `"python`) {
+		return false
+	}
+	return pidRunsTrainer(pid)
+}
+
+var (
+	trainerCheckMu sync.Mutex
+	trainerCheck   = map[int]trainerCheckEntry{}
+)
+
+type trainerCheckEntry struct {
+	at time.Time
+	ok bool
+}
+
+// pidRunsTrainer: その python が、学習（ai-toolkit の run.py）か。PID は使い回されるので、別の python
+// （ComfyUI など）を、学習と取り違えて止めないために、コマンドラインを確かめる。調べられなければ「学習」とみなす
+func pidRunsTrainer(pid int) bool {
+	trainerCheckMu.Lock()
+	if e, ok := trainerCheck[pid]; ok && time.Since(e.at) < 30*time.Second {
+		trainerCheckMu.Unlock()
+		return e.ok
+	}
+	trainerCheckMu.Unlock()
+	c := exec.Command("powershell", "-NoProfile", "-Command",
+		fmt.Sprintf("(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine", pid))
+	hideWindow(c)
+	out, err := c.Output()
+	ok := true
+	if cl := strings.TrimSpace(string(out)); err == nil && cl != "" {
+		ok = strings.Contains(strings.ToLower(cl), "run.py")
+	}
+	trainerCheckMu.Lock()
+	if len(trainerCheck) > 64 {
+		trainerCheck = map[int]trainerCheckEntry{}
+	}
+	trainerCheck[pid] = trainerCheckEntry{time.Now(), ok}
+	trainerCheckMu.Unlock()
+	return ok
 }
 
 func (w *Workspace) trainPID(name string) int {
@@ -529,8 +577,21 @@ func clampInt(v *int, lo, hi int) {
 // Sanitize: 範囲を外れた数値を、使える範囲に収める（巨大な値で、生成や学習が、終わらなくなるのを防ぐ）
 func (p *Project) Sanitize() {
 	clampInt(&p.Gen.Steps, 1, 200)
-	if p.Gen.CFG < 0 || p.Gen.CFG > 30 {
+	p.sanitizeFloats()
+	if !(p.Gen.CFG >= 0 && p.Gen.CFG <= 30) {
 		p.Gen.CFG = 4.5
+	}
+	{ // 解像度: 範囲外の値は捨てる（空になれば既定）
+		var rs []int
+		for _, r := range p.Train.Resolution {
+			if r >= 64 && r <= 4096 {
+				rs = append(rs, r)
+			}
+		}
+		if len(rs) == 0 {
+			rs = []int{896, 1024}
+		}
+		p.Train.Resolution = rs
 	}
 	clampInt(&p.Target, 1, 100000)
 	clampInt(&p.MaxOutfitPct, 1, 100)
@@ -542,7 +603,7 @@ func (p *Project) Sanitize() {
 	clampInt(&p.Train.Alpha, 1, 256)
 	clampInt(&p.Train.Repeats, 1, 1000)
 	clampInt(&p.Train.Blocks, 0, 256)
-	if p.Train.LR <= 0 || p.Train.LR > 1 {
+	if !(p.Train.LR > 0 && p.Train.LR <= 1) {
 		p.Train.LR = 2e-4
 	}
 	g := &p.MasterGen
@@ -635,4 +696,28 @@ func (s *stallWatch) check(c *Comfy, pending int) bool {
 func urlValues(im OutImage) string {
 	q := url.Values{"filename": {im.Filename}, "subfolder": {im.Subfolder}, "type": {im.Type}}
 	return q.Encode()
+}
+
+// sanitizeFloats: NaN・無限大の数値（入力欄からの不正な値）を、使える値に直す
+func (p *Project) sanitizeFloats() {
+	bad := func(f float64) bool { return math.IsNaN(f) || math.IsInf(f, 0) }
+	if bad(p.Gen.CFG) {
+		p.Gen.CFG = 4.5
+	}
+	if bad(p.Train.LR) {
+		p.Train.LR = 2e-4
+	}
+	if bad(p.TaggerThreshold) {
+		p.TaggerThreshold = 0.35
+	}
+	for i := range p.Gen.Loras {
+		if bad(p.Gen.Loras[i].Strength) {
+			p.Gen.Loras[i].Strength = 1
+		}
+	}
+	for i := range p.Rules {
+		if bad(p.Rules[i].Threshold) {
+			p.Rules[i].Threshold = 0.35
+		}
+	}
 }

@@ -169,7 +169,10 @@ def expand_requirements(req_path, skip_pkgs, seen=None):
             sub = s.split(None, 1)[1].strip()
             out.extend(expand_requirements(rp.parent / sub, skip_pkgs, seen))
             continue
-        pkg = s.split("==")[0].split(">=")[0].split("<=")[0].split("~=")[0].split("[")[0].strip().lower()
+        pkg = s
+        for ch in "=<>!~[;@ ":  # xformers<0.0.30 や pkg @ url のような書き方でも、名前だけを取り出す
+            pkg = pkg.split(ch)[0]
+        pkg = pkg.strip().lower()
         if pkg in skip_pkgs:
             continue
         out.append(s)
@@ -554,6 +557,9 @@ type ColabManager struct {
 	activeWS        *Workspace
 	jobLogPath      string
 
+	starting       bool // 開始の準備中（running になる前）
+	busyRetries    int  // 空き待ちの設定（開始の時点の値。画面の設定の書き換えと競合しないよう、控える）
+	busyWaitMin    int
 	cancelFn       context.CancelFunc
 	stopRequested  bool
 	forceStop      bool
@@ -622,8 +628,8 @@ func (m *ColabManager) pollInterval() time.Duration {
 
 func (m *ColabManager) Logf(format string, args ...any) {
 	msg := Tf(format, args...)
+	secrets := m.Auth.SecretsForMask() // 認証の側のロック・ファイル読みは、m.mu の外で（m.mu を持ったまま待たない）
 	m.mu.Lock()
-	secrets := m.Auth.SecretsForMask()
 	if m.activeProxyTok != "" {
 		secrets = append(secrets, m.activeProxyTok)
 	}
@@ -800,12 +806,21 @@ func (m *ColabManager) StartJob(w *Workspace, name string, stage, steps int, gpu
 		return Te("プロジェクトが開かれていません")
 	}
 	m.mu.Lock()
-	if m.running {
+	if m.running || m.starting {
 		cur := m.jobName
 		m.mu.Unlock()
 		return Te("別の Colab 学習ジョブが実行中です (%s)", cur)
 	}
+	m.starting = true // 準備（データセットの作成など）の間に、もう 1 つの開始が通らないようにする
 	m.mu.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			m.mu.Lock()
+			m.starting = false
+			m.mu.Unlock()
+		}
+	}()
 
 	// 認証トークンが取得できるか先に確認（未ログインで準備処理を始めない）
 	authCtx, authCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -849,7 +864,13 @@ func (m *ColabManager) StartJob(w *Workspace, name string, stage, steps int, gpu
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.mu.Lock()
+	m.busyRetries, m.busyWaitMin = 0, 5
+	if m.set != nil {
+		m.busyRetries, m.busyWaitMin = m.set.ColabBusyRetries, m.set.ColabBusyWaitMin
+	}
 	m.running = true
+	m.starting = false
+	started = true
 	m.terminating = false
 	m.jobName = name
 	m.stage = stage
@@ -973,26 +994,71 @@ func (m *ColabManager) runJob(
 	}
 	m.Logf("Colab ランタイムを要求しています (%s / %s / %s)...", spec.Variant, spec.Accelerator, spec.Shape)
 	var err error
-	rt, err = cl.CreateRuntimeProgress(ctx, spec, "", func(d time.Duration) {
-		m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
-	})
-	// 空きが無いとき（NO_RUNTIMES）は、ブラウザの Colab と同じく、同じ GPU の別のメモリの種類（標準 ⇔ ハイメモリ）で、やり直す
-	if err != nil && isNoRuntimesErr(err) && ctx.Err() == nil {
-		for _, alt := range alternativeShapes(ctx, cl, spec) {
-			m.Logf("%s / %s に空きがありません。%s / %s で、やり直します...", spec.Accelerator, spec.Shape, alt.Accelerator, alt.Shape)
-			if rt, err = cl.CreateRuntimeProgress(ctx, alt, "", func(d time.Duration) {
-				m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
-			}); err == nil {
-				shape = alt.Shape
-				m.mu.Lock()
-				m.shape = alt.Shape
-				m.mu.Unlock()
-				break
+	retries, waitMin := m.busyRetries, m.busyWaitMin
+	if waitMin <= 0 {
+		waitMin = 5
+	}
+	for attempt := 0; ; attempt++ {
+		rt, err = cl.CreateRuntimeProgress(ctx, spec, "", func(d time.Duration) {
+			m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
+		})
+		// 空きが無いとき（NO_RUNTIMES）は、ブラウザの Colab と同じく、同じ GPU の別のメモリの種類（標準 ⇔ ハイメモリ）で、やり直す
+		tried := []string{shapeJa(spec.Shape)} // 確かめたメモリの種類（選択中 → 別の種類 の順）
+		if err != nil && isNoRuntimesErr(err) && ctx.Err() == nil {
+			alts := alternativeShapes(ctx, cl, spec)
+			if len(alts) == 0 {
+				m.Logf("%s（%s）に空きがありません（%s には、ほかのメモリの種類がありません）", spec.Accelerator, shapeJa(spec.Shape), spec.Accelerator)
 			}
-			if !isNoRuntimesErr(err) || ctx.Err() != nil {
-				break
+			for _, alt := range alts {
+				tried = append(tried, shapeJa(alt.Shape))
+				m.Logf("%s（%s）に空きがありません。%s（%s）を確かめます...", spec.Accelerator, strings.Join(tried[:len(tried)-1], "・"), alt.Accelerator, shapeJa(alt.Shape))
+				if rt, err = cl.CreateRuntimeProgress(ctx, alt, "", func(d time.Duration) {
+					m.Logf("ランタイムの割り当てを待っています（%s 経過）...", fmtDur(d))
+				}); err == nil {
+					m.Logf("%s（%s）を確保しました", alt.Accelerator, shapeJa(alt.Shape))
+					shape = alt.Shape
+					m.mu.Lock()
+					m.shape = alt.Shape
+					m.mu.Unlock()
+					break
+				}
+				if !isNoRuntimesErr(err) || ctx.Err() != nil {
+					break
+				}
 			}
 		}
+		// それでも空きが無ければ、設定の間隔をあけて、設定の回数まで、やり直す（空きは、時間をおくと戻ることが多い）
+		if err == nil || !isNoRuntimesErr(err) || ctx.Err() != nil || attempt >= retries {
+			break
+		}
+		next := time.Now().Add(time.Duration(waitMin) * time.Minute)
+		m.Logf("%s（%s）に空きがありません。%s に、%d 回目のやり直し（全 %d 回、%s の順に確かめます）を行います。待つのをやめるときは「GPU の空き待ちをやめる」を押してください（「学習」または「Colab」の画面）", spec.Accelerator, strings.Join(tried, "・"), next.Format("15:04"), attempt+1, retries, strings.Join(tried, " → "))
+		m.mu.Lock()
+		m.phase = "waiting_gpu"
+		m.mu.Unlock()
+		m.notify()
+		ok := sleepCtx(ctx, time.Duration(waitMin)*time.Minute)
+		m.mu.Lock()
+		m.phase = "creating_runtime"
+		m.mu.Unlock()
+		m.notify()
+		if !ok {
+			err = ctx.Err()
+			break
+		}
+		m.Logf("%d 回目のやり直し（全 %d 回）: Colab ランタイムを要求しています（%s / %s / %s）...", attempt+1, retries, spec.Variant, spec.Accelerator, spec.Shape)
+	}
+	if err != nil && ctx.Err() != nil { // 空き待ち・確保中に「やめる」を押した（ランタイムは、まだ作られていない）
+		m.mu.Lock()
+		m.phase = "stopped"
+		m.errMsg = ""
+		m.mu.Unlock()
+		m.Logf("GPU の空き待ち・確保を中止しました（作成の要求が残らないよう、取り消しました。ランタイムは使われていません）")
+		termReason = "停止"
+		return
+	}
+	if err != nil && isNoRuntimesErr(err) && retries > 0 {
+		err = Te("%v（%d 回やり直しても、空きがありませんでした。時間をおくか、別の GPU を選んでください）", err, retries)
 	}
 	if err != nil {
 		m.mu.Lock()
@@ -1115,10 +1181,18 @@ func (m *ColabManager) runJob(
 			break
 		}
 		if wantStop && !stopFlagSent {
-			stopFlagSent = true
-			stopSentAt = time.Now()
-			m.Logf("手動終了要求を受信: Colab 側へ stop.flag を送信しています...")
-			_ = jc.UploadText(ctx, "lorastudio_job/stop.flag", "stop\n")
+			if stopSentAt.IsZero() {
+				stopSentAt = time.Now()
+				m.Logf("手動終了要求を受信: Colab 側へ stop.flag を送信しています...")
+			}
+			if uerr := jc.UploadText(ctx, "lorastudio_job/stop.flag", "stop"+string(rune(10))); uerr == nil {
+				stopFlagSent = true
+			} else {
+				m.Logf("stop.flag を送れませんでした（もう一度送ります）: %v", uerr)
+				if time.Since(stopSentAt) > 25*time.Second {
+					stopFlagSent = true // 送れないまま。下の時間切れの判定で、API での終了へ進む
+				}
+			}
 		}
 		if stopFlagSent && time.Since(stopSentAt) > 25*time.Second {
 			termReason = "手動終了（タイムアウト後に強制終了）"
@@ -1402,9 +1476,17 @@ func (m *ColabManager) downloadOutputs(ctx context.Context, jc *JupyterClient, w
 			continue
 		}
 		dst := filepath.Join(outDir, base)
-		dlCtx, dc := context.WithTimeout(context.Background(), 15*time.Minute)
-		err := jc.DownloadFile(dlCtx, rp, dst)
-		dc()
+		var err error
+		for try := 1; try <= 3; try++ { // このあとランタイムを終了するので、一時的な失敗で、学習の結果を失わないよう、やり直す
+			dlCtx, dc := context.WithTimeout(context.Background(), 15*time.Minute)
+			err = jc.DownloadFile(dlCtx, rp, dst)
+			dc()
+			if err == nil {
+				break
+			}
+			m.Logf("LoRA のダウンロードに失敗しました（%d/3 回目）: %s: %v", try, base, err)
+			time.Sleep(time.Duration(try) * 3 * time.Second)
+		}
 		if err != nil {
 			m.Logf("エラー: LoRA ダウンロード失敗 (%s): %v", base, err)
 			continue
@@ -1439,7 +1521,7 @@ func (m *ColabManager) finalizeRuntime(
 	m.mu.Unlock()
 	m.notify()
 
-	termCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	termCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute) // 旧プロキシが止まるのを待つ分（最大 3 分）を含む
 	defer cancel()
 
 	rep := TerminateRuntimeTripleCheck(termCtx, cl, runtimeName, conn, reason, func(r ColabTermReport) {
@@ -1503,9 +1585,19 @@ func (m *ColabManager) ManualStopJob(downloadSaved bool) {
 			m.forceStop = true
 		}
 	}
+	// ランタイムがまだ無い（GPU の空き待ち・確保中）なら、回収するものは無いので、待つのをすぐやめる
+	noRuntimeYet := running && rt == "" && (m.phase == "waiting_gpu" || m.phase == "creating_runtime")
 	cancel := m.cancelFn
 	m.mu.Unlock()
 
+	if noRuntimeYet {
+		m.Logf("GPU の空き待ちをやめます")
+		if cancel != nil {
+			cancel()
+		}
+		m.notify()
+		return
+	}
 	if running {
 		if downloadSaved {
 			m.Logf("手動停止コマンド（保存済み回収後に終了）を受け付けました")
@@ -1541,11 +1633,12 @@ func (m *ColabManager) ManualTerminateRuntime(runtimeName string, conn ColabConn
 			return
 		}
 		m.terminating = true
+		aws, jobName, gpu, shape := m.activeWS, m.jobName, m.gpu, m.shape // ロックの外で読むと、ジョブの側の書き込みと競合する
 		m.mu.Unlock()
 		m.notify()
 
 		cl := m.client()
-		m.finalizeRuntime(cl, rn, conn, m.activeWS, m.jobName, m.gpu, m.shape, reason)
+		m.finalizeRuntime(cl, rn, conn, aws, jobName, gpu, shape, reason)
 
 		lctx, lcancel := context.WithTimeout(context.Background(), 30*time.Second)
 		rts, err := cl.ListRuntimes(lctx)
@@ -1569,12 +1662,30 @@ func (m *ColabManager) ManualTerminateAll() {
 			m.mu.Unlock()
 			return
 		}
+		wasRunning := m.running
 		if m.running {
 			m.stopRequested = true
 			m.forceStop = true
 			if m.cancelFn != nil {
 				m.cancelFn()
 			}
+		}
+		m.mu.Unlock()
+		if wasRunning { // ジョブ自身の終了処理（3 重チェック）と重ならないよう、終わるのを待ってから、全体を終了する
+			for i := 0; i < 300; i++ {
+				m.mu.Lock()
+				r := m.running
+				m.mu.Unlock()
+				if !r {
+					break
+				}
+				time.Sleep(time.Second)
+			}
+		}
+		m.mu.Lock()
+		if m.terminating {
+			m.mu.Unlock()
+			return
 		}
 		m.terminating = true
 		m.mu.Unlock()
@@ -1611,7 +1722,11 @@ func (m *ColabManager) ManualTerminateAll() {
 				allOK = false
 			}
 		}
-		rem, _ := cl.ListRuntimes(ctx)
+		rem, remErr := cl.ListRuntimes(ctx)
+		if remErr != nil { // 一覧が取れないのに「残っていない」とは言えない
+			allOK = false
+			m.Logf("エラー: 終了後のランタイム一覧を取得できませんでした（終了を確認できません）: %v", remErr)
+		}
 
 		m.mu.Lock()
 		m.terminating = false
@@ -1701,6 +1816,18 @@ func colabCLI(args []string, stopMode bool) int {
 	return 0
 }
 
+// sleepCtx: d だけ待つ。途中で止められたら false
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // isNoRuntimesErr: GPU の空きが無い（NO_RUNTIMES / resource_exhausted）エラーか
 func isNoRuntimesErr(err error) bool {
 	if err == nil {
@@ -1770,4 +1897,15 @@ func agoText(d time.Duration) string {
 		return T("たった今")
 	}
 	return Tf("%s 前", fmtDur(d))
+}
+
+// shapeJa: メモリの種類の表示名
+func shapeJa(shape string) string {
+	switch shape {
+	case "SHAPE_STANDARD":
+		return T("標準 RAM")
+	case "SHAPE_HIGHMEM":
+		return T("ハイメモリ")
+	}
+	return shape
 }

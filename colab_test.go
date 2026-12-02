@@ -1158,3 +1158,76 @@ func TestFitEligibleSpec(t *testing.T) {
 		t.Fatal("使えない GPU で、止めていません")
 	}
 }
+
+// 待っている途中で中止したら、あとからランタイムができて計算単位を使い続けないよう、削除を要求する。
+// 空きが無いと断られたときは、何も作られていないので、削除は要求しない
+func TestCreateRuntimeCancelDeletesPending(t *testing.T) {
+	var mu sync.Mutex
+	deleted := ""
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-9", "done": false})
+		case r.URL.Path == "/v1/operations/op-9:wait":
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select { // 完了しないまま待たせる
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deleted = r.URL.Path
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cl := &ColabClient{BaseURL: srv.URL, ProjectID: "p", RetryWait: time.Millisecond,
+		TokenFn: func(context.Context) (string, error) { return "tok", nil }}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-started; cancel() }()
+	if _, err := cl.CreateRuntimeProgress(ctx, RuntimeSpecFromSelection("L4", "SHAPE_STANDARD"), "rt-cancel-1", nil); err == nil {
+		t.Fatal("中止したのに、成功しました")
+	}
+	mu.Lock()
+	got := deleted
+	mu.Unlock()
+	if got != "/v1beta/runtimes/rt-cancel-1" {
+		t.Fatalf("中止のあと、作成中のランタイムの削除を要求していません: %q", got)
+	}
+
+	// 空きなし（断られた）なら、削除しない
+	deleted = ""
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-10", "done": false})
+		case r.URL.Path == "/v1/operations/op-10:wait":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/op-10", "done": true,
+				"error": map[string]any{"code": 9, "message": "no capacity", "details": []map[string]any{{"reason": "NO_RUNTIMES"}}}})
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deleted = r.URL.Path
+			mu.Unlock()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv2.Close()
+	cl.BaseURL = srv2.URL
+	if _, err := cl.CreateRuntime(context.Background(), RuntimeSpecFromSelection("L4", "SHAPE_STANDARD"), "rt-busy-1"); err == nil || !isNoRuntimesErr(err) {
+		t.Fatalf("空きなしのエラーを返していません: %v", err)
+	}
+	mu.Lock()
+	got = deleted
+	mu.Unlock()
+	if got != "" {
+		t.Fatalf("断られたのに、削除を要求しています: %q", got)
+	}
+}

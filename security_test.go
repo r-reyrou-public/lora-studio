@@ -363,7 +363,7 @@ func TestSecurityTrainingStuck(t *testing.T) {
 		t.Errorf("古いログを、古いと判定できない: %v", d)
 	}
 	// 同じ名前の学習が動いていれば、二重には始めない（実際の python を、学習の代わりに動かす）
-	cmd := exec.Command("python", "-c", "import time; time.sleep(60)")
+	cmd := exec.Command("python", "-c", "import time; time.sleep(60)", "run.py") // 学習（run.py）の見かけ
 	if err := cmd.Start(); err == nil {
 		defer cmd.Process.Kill()
 		os.WriteFile(w.path("logs", "dup.pid"), []byte(fmt.Sprint(cmd.Process.Pid)), 0o644)

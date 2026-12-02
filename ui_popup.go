@@ -23,11 +23,12 @@ func (a *App) loadThumb(path string) *imgEntry {
 	if a.thumbs == nil {
 		a.thumbs = map[string]*imgEntry{}
 	}
-	if e, ok := a.thumbs[path]; ok {
+	if e, ok := a.thumbs[path]; ok && entryFresh(e, path) {
 		e.used = a.frameNo
 		return e
 	}
 	e := &imgEntry{used: a.frameNo}
+	stampEntry(e, path)
 	a.thumbs[path] = e
 	evictOldest(a.thumbs, maxThumbs)
 	if err := checkImageSize(path); err != nil {

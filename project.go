@@ -103,10 +103,11 @@ type Project struct {
 	Gen                   GenSettings   `json:"gen"`
 	Train                 TrainSettings `json:"train"`
 	Nodes                 NodeMap       `json:"nodes"`
-	Target                int           `json:"target"`         // 最低枚数
-	MaxOutfitPct          int           `json:"max_outfit_pct"` // 1つの衣装の上限（%）
-	BaseLora              string        `json:"base_lora"`      // 既存の土台 LoRA（空なら1段階目で作る）
-	Master                string        `json:"master"`         // master\ 内のファイル名
+	Target                int           `json:"target"`                       // 最低枚数
+	MaxOutfitPct          int           `json:"max_outfit_pct"`               // 1つの衣装の上限（%）
+	BaseLora              string        `json:"base_lora"`                    // 既存の土台 LoRA（空なら1段階目で作る）
+	Stage1AutoAccept      bool          `json:"stage1_auto_accept,omitempty"` // 土台の画像を、目視選別を通さず採用する（既定 false = 目視選別する）
+	Master                string        `json:"master"`                       // master\ 内のファイル名
 	ComfyURL              string        `json:"comfy_url"`
 	ComfyDir              string        `json:"comfy_dir"`
 	AiToolkit             string        `json:"ai_toolkit"`
@@ -249,7 +250,22 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil { // 停電・強制終了で、0 バイトのファイルが残らないように、ディスクへ書き切ってから置き換える
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -258,10 +274,14 @@ func writeJSON(path string, v any) error {
 func (w *Workspace) Save() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.P.sanitizeFloats() // NaN・無限大は JSON にできず、保存が毎回失敗してしまう
 	// 5 分に 1 回、直前の state.json を state.json.bak に控える（壊れたときの復元用）
 	if time.Since(w.lastBak) > 5*time.Minute {
 		if fileOK(w.path("state.json")) {
 			_ = copyFile(w.path("state.json"), w.path("state.json.bak"))
+		}
+		if fileOK(w.path("project.json")) {
+			_ = copyFile(w.path("project.json"), w.path("project.json.bak"))
 		}
 		w.lastBak = time.Now()
 	}
@@ -293,7 +313,12 @@ func CreateWorkspace(root, name, trigger string) (*Workspace, error) {
 func OpenWorkspace(dir string) (*Workspace, error) {
 	w := &Workspace{Dir: dir, P: &Project{}, S: &State{Images: map[string]*ImgState{}}}
 	if err := readJSONFile(w.path("project.json"), w.P); err != nil {
-		return nil, Te("project.json を読めません: %s", err.Error())
+		bak := w.path("project.json.bak")
+		w.P = &Project{}
+		if !fileOK(bak) || readJSONFile(bak, w.P) != nil {
+			return nil, Te("project.json を読めません: %s", err.Error())
+		}
+		w.LoadWarn = T("project.json が壊れていたため、直前のバックアップ（project.json.bak）から開きました")
 	}
 	if _, err := os.Stat(w.path("state.json")); err == nil {
 		if err := readJSONFile(w.path("state.json"), w.S); err != nil {

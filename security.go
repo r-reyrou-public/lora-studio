@@ -202,7 +202,9 @@ func (w *Workspace) sanitizeState() int {
 		ok := im != nil && plainFileName(k) && plainFileName(im.File)
 		if ok && im.Rel != "" {
 			_, ok2 := w.safeJoin(im.Rel)
-			ok = ok2 && (strings.HasPrefix(im.Rel, "stage1/") || strings.HasPrefix(im.Rel, "stage2/"))
+			// 「stage1/../project.json」のように、先頭だけ合わせて、設定ファイルを指す形も除く（整えてから見る）
+			c := filepath.ToSlash(filepath.Clean(filepath.FromSlash(im.Rel)))
+			ok = ok2 && c == im.Rel && !strings.Contains(c, ":") && (strings.HasPrefix(c, "stage1/") || strings.HasPrefix(c, "stage2/"))
 		}
 		if !ok {
 			delete(w.S.Images, k)

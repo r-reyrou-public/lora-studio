@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -437,4 +438,26 @@ meta:
 		res[0], res[1], steps, esc(spec.NoiseScheduler), extraTrainLines, p.Train.LR, dtype,
 		esc(spec.Arch), esc(baseModel), quantize, extraModelLines, lowVRAM,
 		esc(spec.Sampler), steps+1, sampleW, sampleH)
+}
+
+// customModelWarning: カスタムモデルの指定の誤りを知らせる（問題がなければ ""）
+func customModelWarning(model, backend string) string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return T("まだ、学習に使うモデルが指定されていません")
+	}
+	local := filepath.IsAbs(m) || strings.HasPrefix(m, `\`) || strings.Contains(m, `:\`)
+	if !local {
+		if strings.Count(m, "/") != 1 || strings.HasSuffix(strings.ToLower(m), ".safetensors") {
+			return T("Hugging Face のモデル名は「所有者/モデル名」の形です（例: circlestone-labs/Anima-Base-v1.0-Diffusers）")
+		}
+		return ""
+	}
+	if backend == "colab" {
+		return T("Colab では、この PC のフォルダは読めません。Hugging Face のモデル名を入力するか、学習の実行先を「ローカル」にしてください")
+	}
+	if !fileOK(filepath.Join(m, "model_index.json")) {
+		return T("このフォルダには model_index.json がありません。Diffusers 形式のモデルのフォルダを選んでください")
+	}
+	return ""
 }

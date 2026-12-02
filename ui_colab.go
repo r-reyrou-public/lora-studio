@@ -156,6 +156,8 @@ func colabPhaseLabel(phase string) string {
 		return "待機中"
 	case "creating_runtime":
 		return "ランタイム確保中"
+	case "waiting_gpu":
+		return "GPU の空き待ち（「GPU の空き待ちをやめる」で中止できます）"
 	case "uploading":
 		return "データ・設定転送中"
 	case "starting":
@@ -287,6 +289,17 @@ func (a *App) colabGPUWidget(gpu *string, shape *string) layout.Widget {
 				a.saveSettings()
 			}
 		}),
+		vgap(4),
+		a.label("GPU に空きが無いとき、やり直す回数:"),
+		a.choice("cb.busyn", strconv.Itoa(a.set.ColabBusyRetries), [][2]string{{"0", "やり直さない"}, {"3", "3 回"}, {"6", "6 回"}, {"12", "12 回"}, {"24", "24 回"}}, func(v string) {
+			a.set.ColabBusyRetries, _ = strconv.Atoi(v)
+			a.saveSettings()
+		}),
+		a.label("やり直す間隔:"),
+		a.choice("cb.busyw", strconv.Itoa(a.set.ColabBusyWaitMin), [][2]string{{"2", "2 分"}, {"5", "5 分"}, {"10", "10 分"}, {"15", "15 分"}}, func(v string) {
+			a.set.ColabBusyWaitMin, _ = strconv.Atoi(v)
+			a.saveSettings()
+		}),
 	}
 	ws = append(ws, specWidgets...)
 	return a.col(ws...)
@@ -365,7 +378,11 @@ func (a *App) colabManualStopCard() layout.Widget {
 
 	// 1. 実行中または直近のジョブに対する手動終了コマンド
 	var jobBtns []layout.Widget
-	if snap.Running {
+	if snap.Running && snap.RuntimeName == "" && (snap.Phase == "waiting_gpu" || snap.Phase == "creating_runtime") {
+		jobBtns = append(jobBtns, a.btnColorW("cb.stop.wait", "GPU の空き待ちをやめる", colErr, func() {
+			a.colab.ManualStopJob(true)
+		}))
+	} else if snap.Running {
 		jobBtns = append(jobBtns,
 			a.btnW("cb.stop.save", "手動停止コマンドを送る（保存済み回収して 3重終了）", func() {
 				a.colab.ManualStopJob(true)
@@ -804,6 +821,10 @@ func (a *App) pageColab(gtx C) []layout.Widget {
 				a.colab.RefreshSpecsAndSub()
 			}),
 			a.btnW("cb.logout", "ログアウト（トークン削除）", func() {
+				if snap := a.colab.Snapshot(); snap.Running || snap.Terminating {
+					a.setStatus("Colab のジョブまたは終了処理の実行中は、ログアウトできません（トークンが無いと、ランタイムを終了できなくなります）")
+					return
+				}
 				_ = ClearColabTokens()
 				ui.setAuthResult(false, "保存済みアクセストークンを削除しました")
 				a.colab.Logf("Google Colab のログイントークンを削除しました")

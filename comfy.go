@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -168,6 +169,9 @@ func (c *Comfy) Submit(p ComfyPrompt) (string, error) {
 	if len(resp.NodeErrors) > 0 {
 		return "", Te("node_errors: %v", resp.NodeErrors)
 	}
+	if resp.PromptID == "" { // 空のまま進むと、履歴の全件を取りに行き、いつまでも待つ
+		return "", Te("ComfyUI がジョブの番号を返しませんでした")
+	}
 	return resp.PromptID, nil
 }
 
@@ -211,12 +215,51 @@ func (c *Comfy) History(id string) (done bool, imgs []OutImage, err error) {
 	if e.Status.StatusStr == "error" {
 		return true, nil, Te("ComfyUI がエラーを返しました")
 	}
-	for _, o := range e.Outputs {
-		for _, im := range o.Images {
-			imgs = append(imgs, OutImage{im.Filename, im.Subfolder, im.Type})
+	// 保存された画像（type=output）を先に。プレビュー用の一時画像（temp）は、保存の画像が無いときだけ
+	ids := make([]string, 0, len(e.Outputs))
+	for id := range e.Outputs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids) // map の順番は、毎回違う
+	var temps []OutImage
+	for _, id := range ids {
+		for _, im := range e.Outputs[id].Images {
+			if im.Type == "temp" {
+				temps = append(temps, OutImage{im.Filename, im.Subfolder, im.Type})
+			} else {
+				imgs = append(imgs, OutImage{im.Filename, im.Subfolder, im.Type})
+			}
 		}
 	}
+	if len(imgs) == 0 {
+		imgs = temps
+	}
 	return e.Status.Completed || len(imgs) > 0, imgs, nil
+}
+
+// Cancel: 投入したジョブを取り消す（待ちなら、キューから消す。自分のジョブが実行中なら、中断する。
+// 別のジョブが実行中のときは、中断しない）
+func (c *Comfy) Cancel(id string) {
+	if id == "" {
+		return
+	}
+	var q struct {
+		R [][]any `json:"queue_running"`
+	}
+	running := false
+	if c.getJSON("/queue", &q) == nil {
+		for _, it := range q.R {
+			if len(it) > 1 {
+				if s, _ := it[1].(string); s == id {
+					running = true
+				}
+			}
+		}
+	}
+	_ = c.postJSON("/queue", map[string]any{"delete": []string{id}}, nil)
+	if running {
+		_ = c.postJSON("/interrupt", map[string]any{}, nil)
+	}
 }
 
 func (c *Comfy) Free() error {

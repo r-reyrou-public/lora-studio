@@ -65,7 +65,19 @@ func openST(path string) (*stFile, error) {
 	s := &stFile{f: f, dataStart: 8 + int64(n), tensors: map[string]stTensor{}}
 	for k, v := range raw {
 		if k == "__metadata__" {
-			_ = json.Unmarshal(v, &s.meta)
+			// 値が文字列でない項目も、読み落とさない（検査・除去の対象にするため、JSON の文字列にして持つ）
+			var anyMeta map[string]json.RawMessage
+			if json.Unmarshal(v, &anyMeta) == nil {
+				s.meta = map[string]string{}
+				for mk, mv := range anyMeta {
+					var str string
+					if json.Unmarshal(mv, &str) == nil {
+						s.meta[mk] = str
+					} else {
+						s.meta[mk] = string(mv)
+					}
+				}
+			}
 			continue
 		}
 		var t stTensor
@@ -212,6 +224,11 @@ func ComputeBlockMap(refPath, targetPath string) (*BlockMap, error) {
 		return nil, err
 	}
 	res := &BlockMap{Map: map[int]int{}, MinSim: 1}
+	tgtOrder := make([]int, 0, len(tgt))
+	for j := range tgt {
+		tgtOrder = append(tgtOrder, j)
+	}
+	sort.Ints(tgtOrder)
 	used := map[int]int{}
 	var sum float64
 	for i := 0; i < len(ref); i++ {
@@ -220,8 +237,8 @@ func ComputeBlockMap(refPath, targetPath string) (*BlockMap, error) {
 			return nil, Te("基準のチェックポイントに、ブロック %d がありません", i)
 		}
 		best, bj := -2.0, -1
-		for j, t := range tgt {
-			if s := dot(r, t); s > best {
+		for _, j := range tgtOrder { // 番号の小さい順（map の順番は毎回違い、同点のとき対応先が変わってしまう）
+			if s := dot(r, tgt[j]); s > best {
 				best, bj = s, j
 			}
 		}
@@ -290,7 +307,7 @@ func RemapLoRA(src, dst string, m map[int]int) error {
 	newT := map[string]stTensor{}
 	for _, k := range s.keys {
 		nk := k
-		if mm := blockIdxRe.FindStringSubmatch(k); mm != nil {
+		if mm := ditBlockMatch(k); mm != nil {
 			i, _ := strconv.Atoi(mm[1])
 			j, ok := m[i]
 			if !ok {

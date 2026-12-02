@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ---------- INI の読み書き（[節] と key=value。; と # で始まる行はコメント） ----------
@@ -77,8 +78,10 @@ func (s Settings) toINI() string {
 	sb.WriteString("[paths]\r\n")
 	fmt.Fprintf(&sb, "comfy_url=%s\r\ncomfy_dir=%s\r\nai_toolkit=%s\r\n\r\n", s.ComfyURL, s.ComfyDir, s.AiToolkit)
 	sb.WriteString("[colab]\r\n")
-	fmt.Fprintf(&sb, "auth_mode=%s\r\nproject_id=%s\r\ndefault_gpu=%s\r\ndefault_shape=%s\r\n\r\n",
+	fmt.Fprintf(&sb, "auth_mode=%s\r\nproject_id=%s\r\ndefault_gpu=%s\r\ndefault_shape=%s\r\n",
 		s.ColabAuthMode, s.ColabProjectID, s.ColabDefaultGPU, s.ColabDefaultShape)
+	fmt.Fprintf(&sb, "; GPU に空きが無いとき、やり直す回数（0 = やり直さない）と、その間隔（分）\r\nbusy_retries=%d\r\nbusy_wait_min=%d\r\n\r\n",
+		s.ColabBusyRetries, s.ColabBusyWaitMin)
 	sb.WriteString("[window]\r\n")
 	fmt.Fprintf(&sb, "x=%d\r\ny=%d\r\nwidth=%d\r\nheight=%d\r\nmaximized=%s\r\nvalid=%s\r\n",
 		s.Win.X, s.Win.Y, s.Win.W, s.Win.H, b2s(s.Win.Max), b2s(s.Win.Valid))
@@ -106,6 +109,8 @@ func LoadSettings() Settings {
 		s.ColabProjectID = d.str("colab", "project_id", "")
 		s.ColabDefaultGPU = d.str("colab", "default_gpu", s.ColabDefaultGPU)
 		s.ColabDefaultShape = d.str("colab", "default_shape", s.ColabDefaultShape)
+		s.ColabBusyRetries = d.integer("colab", "busy_retries", s.ColabBusyRetries)
+		s.ColabBusyWaitMin = d.integer("colab", "busy_wait_min", s.ColabBusyWaitMin)
 		s.Win = WinPlace{X: d.integer("window", "x", 0), Y: d.integer("window", "y", 0), W: d.integer("window", "width", 0),
 			H: d.integer("window", "height", 0), Max: d.boolean("window", "maximized", false), Valid: d.boolean("window", "valid", false)}
 	}
@@ -117,6 +122,8 @@ func LoadSettings() Settings {
 	default:
 		s.ColabDefaultGPU = "L4"
 	}
+	clampInt(&s.ColabBusyRetries, 0, 50)
+	clampInt(&s.ColabBusyWaitMin, 1, 60)
 	if s.ColabDefaultShape != "SHAPE_HIGHMEM" {
 		s.ColabDefaultShape = "SHAPE_STANDARD"
 	}
@@ -126,7 +133,7 @@ func LoadSettings() Settings {
 	if s.Theme != "light" && s.Theme != "dark" {
 		s.Theme = "system"
 	}
-	if s.TextSize < 10 || s.TextSize > 24 {
+	if !(s.TextSize >= 10 && s.TextSize <= 24) { // NaN も、ここで既定に戻す
 		s.TextSize = 14
 	}
 	if s.Root == "" {
@@ -143,6 +150,8 @@ func (s Settings) Save() error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
+	settingsFileMu.Lock() // 閉じるときの保存が重なっても、同じ一時ファイルを同時に使わない
+	defer settingsFileMu.Unlock()
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, []byte(s.toINI()), 0o644); err != nil {
 		return err
@@ -159,3 +168,5 @@ func cleanValue(s string) string {
 		return r
 	}, s)
 }
+
+var settingsFileMu sync.Mutex

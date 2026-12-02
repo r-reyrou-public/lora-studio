@@ -94,14 +94,7 @@ func BuildMasterPrompt(p *Project, seed int, prefix string) ComfyPrompt {
 	if arr == nil {
 		arr = []any{}
 	}
-	neg := p.Negative
-	if rn := p.BuildNegative(); rn != "" && !strings.Contains(neg, rn) {
-		if neg != "" {
-			neg = rn + ",\n" + neg
-		} else {
-			neg = rn
-		}
-	}
+	neg := p.BuildNegative() // ルールのネガティブ + 共通のネガティブ（共通の分は、BuildNegative が含む）
 	q := ComfyPrompt{
 		n.Ckpt: node("CheckpointLoaderSimple", map[string]any{"ckpt_name": p.Gen.Checkpoint}),
 		"10":   node("CLIPLoader", map[string]any{"clip_name": g.ClipName, "type": "stable_diffusion", "device": "default"}),
@@ -177,6 +170,9 @@ func (w *Workspace) GenerateMasterCandidates(c *Comfy, t *Task) error {
 			done++
 			t.Set(done, g.Count, Tf("生成中 %d / %d", done, g.Count))
 			break
+		}
+		if t.Cancelled() {
+			c.Cancel(id)
 		}
 	}
 	return nil

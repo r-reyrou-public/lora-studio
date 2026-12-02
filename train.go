@@ -83,11 +83,19 @@ func (w *Workspace) StartTraining(name, yamlText string, comfyModels string) (st
 	cmd.Stdout, cmd.Stderr = lf, lf
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
+		lf.Close()
 		return "", err
 	}
 	pid := cmd.Process.Pid
 	_ = os.WriteFile(w.path("logs", name+".pid"), []byte(strconv.Itoa(pid)), 0o644)
-	go func() { cmd.Wait(); lf.Close() }()
+	go func() {
+		cmd.Wait()
+		lf.Close()
+		// 終わった PID を残さない（PID は使い回され、別のプロセスを「学習中」と見誤る）
+		if b, err := os.ReadFile(w.path("logs", name+".pid")); err == nil && strings.TrimSpace(string(b)) == strconv.Itoa(pid) {
+			_ = os.Remove(w.path("logs", name+".pid"))
+		}
+	}()
 	return logp, nil
 }
 

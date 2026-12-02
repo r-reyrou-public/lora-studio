@@ -308,6 +308,8 @@ func (a *App) pageGen(gtx C) []layout.Widget {
 		vgap(2),
 		a.label("工程内容: マスターから表情・角度・光の違いを約 26 枚つくり、タグ付け・判定を行います（学習自体は「学習」タブでローカル / Colab を選択可）。"),
 		a.label("すでに使いたい LoRA がある場合は、「学習」画面で土台に指定すると、この段階を省けます。"),
+		a.stage1ReviewOption(),
+		a.stage1CountsLabel(),
 		vgap(4),
 		a.stage1Buttons(),
 	))
@@ -369,7 +371,8 @@ func (a *App) pageGen(gtx C) []layout.Widget {
 						a.autoDelConfirm = false
 						n, err := w.DeleteAllAutoRejected()
 						if err != nil {
-							a.setStatus("エラー: %s", err)
+							a.setStatus("エラー: %s（%d 枚を削除したところで止まりました）", err, n)
+							return
 						}
 						a.setStatus("自動除外の画像を %d 枚削除しました", n)
 					}),
@@ -458,13 +461,99 @@ func (a *App) stage1Buttons() layout.Widget {
 		btns = append(btns, a.btnColorW("g.s1.resume", Tf("前回の続きから生成する（%d / %d 枚 済み）", done, total), colOK, func() { a.startStage1(true) }))
 	}
 	btns = append(btns, a.btnW("g.s1ana", "土台の画像をタグ付け・判定する", func() { a.startAnalyze(a.s1Task) }))
+	if acc, need, exc, _ := w.Stage1Counts(); exc > 0 && acc < need {
+		btns = append(btns, a.btnColorW("g.s1.regen", Tf("除外した土台の画像を作り直す（%d 枚）", exc), colAccent, func() { a.startStage1Regen() }))
+	}
 	return a.row(btns...)
+}
+
+// stage1ReviewOption: 土台の画像を目視選別するか（既定: する）
+func (a *App) stage1ReviewOption() layout.Widget {
+	w := a.ws
+	chk := a.check("土台の画像は目視選別しない（自動除外にかからなかったものを、そのまま採用する）", "g.s1.autoacc", &w.P.Stage1AutoAccept)
+	return func(gtx C) D {
+		old := w.P.Stage1AutoAccept
+		d := chk(gtx)
+		if w.P.Stage1AutoAccept != old {
+			_ = w.Save()
+		}
+		return d
+	}
+}
+
+// stage1CountsLabel: 土台の画像の 採用・最低枚数・除外・未選別
+func (a *App) stage1CountsLabel() layout.Widget {
+	w := a.ws
+	acc, need, exc, pend := w.Stage1Counts()
+	if acc+exc+pend == 0 {
+		return func(gtx C) D { return D{} }
+	}
+	msg := Tf("土台の画像: 採用 %d / 最低 %d 枚　除外 %d　未選別 %d", acc, need, exc, pend)
+	col := colOK
+	switch {
+	case pend > 0:
+		msg += T("（「目視選別」で選別してください）")
+		col = colWarn
+	case acc < need && exc > 0:
+		msg += T("（足りない分は「除外した土台の画像を作り直す」で作り直せます）")
+		col = colWarn
+	}
+	return a.colored(msg, col)
+}
+
+// startStage1Regen: 除外した土台の画像を消して、その分だけ生成し直し、タグ付け・判定まで行う
+func (a *App) startStage1Regen() {
+	if a.autoBusy() {
+		a.setStatus("自動の進行が実行中です。止めてから操作してください")
+		return
+	}
+	w := a.ws
+	t := a.s1Task
+	if a.anyTaskRunning() {
+		a.setStatus("ほかの作業が実行中です。終わってから、もう一度押してください")
+		return
+	}
+	py := a.stage1Python()
+	if py == "" {
+		a.setStatus("エラー: Python が見つかりません")
+		return
+	}
+	t.Start("土台の作り直し", 26)
+	go func() {
+		defer handlePanic()
+		n, err := w.ResetRejectedStage1()
+		if err == nil && n > 0 && !t.Cancelled() {
+			err = w.GenerateStage1(t, py)
+		}
+		if err == nil && n > 0 && !t.Cancelled() {
+			err = w.AnalyzeNew(a.tagger, t)
+		}
+		switch {
+		case t.Cancelled():
+			a.setStatus("土台の作り直しを停止しました。「前回の続きから生成する」で続けられます")
+		case err != nil:
+			a.setStatus("エラー: %s", err)
+		case n == 0:
+			a.setStatus("作り直す、除外した土台の画像はありません")
+		default:
+			beep()
+			acc, need, exc, pend := w.Stage1Counts()
+			a.setStatus("除外した土台の画像 %d 枚を作り直しました（採用 %d / 最低 %d、除外 %d、未選別 %d）。「目視選別」で選別してください", n, acc, need, exc, pend)
+		}
+		t.Finish(err)
+		_ = w.Save()
+		a.invalidate()
+	}()
 }
 
 // startStage1: resume=true なら、前回の続き（生成済みは飛ばす）。false なら新規（呼ぶ前に、前回の結果を破棄しておく）
 func (a *App) startStage1(resume bool) {
 	if a.autoBusy() {
 		a.setStatus("自動の進行が実行中です。止めてから操作してください")
+		return
+	}
+	if a.anyTaskRunning() {
+		a.setStatus("ほかの作業が実行中です。終わってから、もう一度押してください")
 		return
 	}
 	w := a.ws
@@ -519,6 +608,10 @@ func (a *App) startGenerate(n int) {
 		a.setStatus("自動の進行が実行中です。止めてから操作してください")
 		return
 	}
+	if a.anyTaskRunning() {
+		a.setStatus("ほかの作業が実行中です。終わってから、もう一度押してください")
+		return
+	}
 	w := a.ws
 	if w.P.BaseLora == "" { // 画風の LoRA だけでは、顔は固定されない
 		// キャラクターの LoRA なしで生成すると、顔立ちが毎回変わり、学習に使えない
@@ -570,6 +663,10 @@ func (a *App) startGenerate(n int) {
 func (a *App) startAnalyze(t *Task) {
 	if a.autoBusy() {
 		a.setStatus("自動の進行が実行中です。止めてから操作してください")
+		return
+	}
+	if a.anyTaskRunning() {
+		a.setStatus("ほかの作業が実行中です。終わってから、もう一度押してください")
 		return
 	}
 	w := a.ws
@@ -724,6 +821,13 @@ func (a *App) pageReview(gtx C) D {
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(trH6(a.th, Tf("%s  採用 %d / 最低 %d  除外 %d", pr, acc, w.P.Target, rej)).Layout),
 				layout.Rigid(func(gtx C) D {
+					if im, ok := w.Img(r.key); ok && im.Stage == 1 {
+						s1acc, s1need, _, _ := w.Stage1Counts()
+						return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, a.colored(Tf("土台の画像（土台の採用 %d / 最低 %d 枚）", s1acc, s1need), colAccent))
+					}
+					return D{}
+				}),
+				layout.Rigid(func(gtx C) D {
 					if im, ok := w.Img(r.key); rev > 0 && ok && im.Status == StReview {
 						return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, a.colored("★ 要確認の画像です（髪の周辺・瞳など、怪しい点があります）", colWarn))
 					}
@@ -735,6 +839,23 @@ func (a *App) pageReview(gtx C) D {
 	body := func(gtx C) D {
 		if r.key == "" {
 			msg := "判定待ちの画像はありません。"
+			s1acc, s1need, s1exc, _ := w.Stage1Counts()
+			if w.P.BaseLora == "" && s1exc > 0 && s1acc < s1need {
+				return a.cardW("",
+					a.colored(Tf("土台の画像が最低枚数に足りません（採用 %d / 最低 %d 枚、除外 %d 枚）。除外した分を作り直してください。", s1acc, s1need, s1exc), colWarn),
+					a.row(a.btnColorW("rv.s1regen", Tf("除外した土台の画像を作り直す（%d 枚）", s1exc), colAccent, func() { a.startStage1Regen() })),
+				)(gtx)
+			}
+			if w.P.BaseLora == "" && s1acc > 0 {
+				return a.cardW("",
+					trH6(a.th, "判定待ちの画像はありません。").Layout,
+					a.row(a.btnW("rv.s1requeue", Tf("採用済みの土台の画像を選別し直す（%d 枚）", s1acc), func() {
+						if n := w.RequeueStage1(); n > 0 {
+							a.setStatus("採用済みの土台の画像 %d 枚を、目視選別の待ちに戻しました", n)
+						}
+					})),
+				)(gtx)
+			}
 			if acc >= w.P.Target {
 				msg = "最低枚数に達しました。「学習」に進めます（さらに増やしても構いません）。"
 			} else if pend == 0 {

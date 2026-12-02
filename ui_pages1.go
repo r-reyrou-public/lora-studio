@@ -164,11 +164,16 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 	for _, name := range h.projects {
 		name := name
 		prj = append(prj, a.row(a.label(name), a.btnW("home.open."+name, "開く", func() {
+			if msg := a.switchBlocker(); msg != "" {
+				h.msg = msg
+				return
+			}
 			w, err := OpenWorkspace(filepath.Join(a.root, name))
 			if err != nil {
 				h.msg = Tf("開けません: %s", err.Error())
 				return
 			}
+			a.leaveWorkspace()
 			a.ws = w
 			autoMsg := ""
 			if _, changed := w.P.SyncTargetGenModel(); changed {
@@ -193,6 +198,9 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 		prj = append(prj, vgap(2))
 	}
 	items = append(items, a.cardW("プロジェクト（キャラごと）", prj...))
+	if a.ws != nil {
+		items = append(items, a.discardCard())
+	}
 	// 新規
 	vocab := LoadVocabCached(a.tagger.Tags())
 	items = append(items, func(gtx C) D { return D{} })
@@ -222,6 +230,10 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 			if t == "" {
 				t = autoTrigger(h.name)
 			}
+			if msg := a.switchBlocker(); msg != "" {
+				h.msg = msg
+				return
+			}
 			w, err := CreateWorkspace(a.root, h.name, t)
 			if err != nil {
 				h.msg = err.Error()
@@ -229,6 +241,7 @@ func (a *App) pageHome(gtx C) []layout.Widget {
 			}
 			w.P.ComfyURL, w.P.ComfyDir, w.P.AiToolkit = a.envP.ComfyURL, a.envP.ComfyDir, a.envP.AiToolkit
 			_ = w.Save()
+			a.leaveWorkspace()
 			a.ws = w
 			h.projects, h.scanned = nil, ""
 			h.name, h.trig = "", ""
@@ -396,6 +409,11 @@ func (a *App) installTagger() {
 	t.Start("タグ付け環境の導入", 0)
 	go func() {
 		defer handlePanic()
+		defer func() { // 異常終了しても、「実行中」のまま残さない
+			if _, _, _, _, _, r, _ := t.Snap(); r {
+				t.Finish(Te("内部エラーで中断しました"))
+			}
+		}()
 		err := a.tagger.Install(func(s string) { t.Set(0, 0, s); a.invalidate() })
 		if err == nil {
 			t.Set(1, 1, "導入が完了しました")
@@ -785,7 +803,7 @@ func (a *App) pageRules(gtx C) []layout.Widget {
 			if strings.TrimSpace(nn) == "" {
 				return
 			}
-			p.Rules = append(p.Rules, Rule{ID: Tf("user_%d", len(p.Rules)+1), Name: nn, Enabled: true, Kind: "tag", Threshold: 0.35})
+			p.Rules = append(p.Rules, Rule{ID: nextRuleID(p.Rules), Name: nn, Enabled: true, Kind: "tag", Threshold: 0.35})
 			a.rulesUI.newName = ""
 			a.resetEditors()
 		}),
@@ -833,4 +851,17 @@ func splitTags(s string) []string {
 		}
 	}
 	return out
+}
+
+// nextRuleID: 使われていない「user_N」の名前。削除してから追加しても、重ならない
+func nextRuleID(rs []Rule) string {
+	used := map[string]bool{}
+	for _, r := range rs {
+		used[r.ID] = true
+	}
+	for n := len(rs) + 1; ; n++ {
+		if id := Tf("user_%d", n); !used[id] {
+			return id
+		}
+	}
 }

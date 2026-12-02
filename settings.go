@@ -33,6 +33,8 @@ type Settings struct {
 	ColabProjectID    string   `json:"colab_project_id"`   // x-goog-user-project 用（非機密）
 	ColabDefaultGPU   string   `json:"colab_default_gpu"`  // T4 / L4 / A100 / H100 / CPU
 	ColabDefaultShape string   `json:"colab_default_shape"`
+	ColabBusyRetries  int      `json:"colab_busy_retries"`  // GPU に空きが無いとき、やり直す回数（0 = やり直さない）
+	ColabBusyWaitMin  int      `json:"colab_busy_wait_min"` // やり直すまでの間隔（分）
 	Win               WinPlace `json:"window"`
 }
 
@@ -56,6 +58,8 @@ func DefaultSettings() Settings {
 		ColabAuthMode:     "oauth",
 		ColabDefaultGPU:   "L4",
 		ColabDefaultShape: "SHAPE_STANDARD",
+		ColabBusyRetries:  6,
+		ColabBusyWaitMin:  5,
 	}
 }
 

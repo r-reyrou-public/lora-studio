@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -20,6 +21,7 @@ func (a *App) autoRunCard() layout.Widget {
 	ws := []layout.Widget{
 		a.label("「土台の画像の生成 → 土台のタグ付け・判定 → 土台の学習 → 衣装入りの生成 → タグ付け・判定」を、順番に自動で進めます。終わっている工程は飛ばします（途中で止めても、もう一度押せば続きから進みます）。"),
 		a.label("土台の LoRA がすでに設定されている場合は、土台の 3 工程を飛ばします。最後の目視選別は、手で行ってください。"),
+		a.label("土台の画像を目視選別する設定のときは、土台の判定のあとで止まります。選別してから、もう一度押すと、除外した分を作り直して（最低枚数に足りるまで）、学習へ進みます。"),
 	}
 	if running {
 		return a.cardW("土台から衣装入りまで自動で進める", ws...)
@@ -41,6 +43,9 @@ func (a *App) autoRunCard() layout.Widget {
 }
 
 func (a *App) anyTaskRunning() bool {
+	if a.discardBusy.Load() { // 破棄の最中は、ほかの作業を始めない（消しているフォルダへ書き込まないため）
+		return true
+	}
 	for _, t := range []*Task{a.s1Task, a.genTask, a.anaTask, a.mTask, a.vTask, a.autoTask} {
 		if _, _, _, _, _, r, _ := t.Snap(); r {
 			return true
@@ -59,8 +64,19 @@ func (a *App) startAutoRun() {
 	t.SetNoETA() // 工程ごとの長さが大きく違う（学習は数時間）ため、残り時間は出さない
 	go func() {
 		defer handlePanic()
+		defer func() { // 異常終了しても、「実行中」のまま残らないようにする（残ると、ほかの作業が始められない）
+			if _, _, _, _, _, r, _ := t.Snap(); r {
+				t.Finish(Te("内部エラーで中断しました"))
+			}
+		}()
 		err := a.autoRun(t)
-		if t.Cancelled() {
+		if errors.Is(err, errStage1Review) {
+			err = nil
+			acc, need, _, pend := a.ws.Stage1Counts()
+			t.Set(1, autoSteps, T("土台の画像の目視選別待ち"))
+			beep()
+			a.setStatus("土台の画像 %d 枚の目視選別を待っています（採用 %d / 最低 %d 枚）。「目視選別」で選別してから、もう一度「自動で進める」を押してください（除外した分は作り直します）", pend, acc, need)
+		} else if t.Cancelled() {
 			a.setStatus("自動の進行を停止しました。もう一度押すと、続きから進みます")
 		} else if err != nil {
 			a.setStatus("自動の進行が止まりました: %s", err)
@@ -101,8 +117,11 @@ func (a *App) runSub(t, sub *Task, name string, total int, fn func() error) erro
 			}
 		}
 	}()
-	err := fn()
-	close(stop)
+	var err error
+	func() {
+		defer close(stop) // fn が異常終了しても、監視の goroutine を残さない
+		err = fn()
+	}()
 	sub.Finish(err)
 	a.invalidate()
 	if t.Cancelled() || sub.Cancelled() {
@@ -155,6 +174,13 @@ func (a *App) autoRun(t *Task) error {
 		if err := a.runSub(t, a.s1Task, "判定", 0, func() error { return w.AnalyzeNew(a.tagger, a.s1Task) }); err != nil || t.Cancelled() {
 			return err
 		}
+		// 2b. 除外で最低枚数に足りなければ、除外した分を作り直して、判定し直す
+		if err := a.autoRegenStage1(t); err != nil || t.Cancelled() {
+			return err
+		}
+		if _, _, _, pend := w.Stage1Counts(); pend > 0 {
+			return errStage1Review // 目視選別を待つ（選別後に、もう一度押すと続きから進む）
+		}
 		// 3. 土台の学習 → 土台に設定
 		if !step(2, "3/5 土台の学習") {
 			return nil
@@ -192,6 +218,52 @@ func (a *App) autoRun(t *Task) error {
 		return nil
 	}
 	return a.runSub(t, a.anaTask, "判定", 0, func() error { return w.AnalyzeNew(a.tagger, a.anaTask) })
+}
+
+// errStage1Review: 自動の進行を、土台の画像の目視選別のために止めた（失敗ではない）
+var errStage1Review = errors.New("stage1 review")
+
+// stage1RegenRounds: 自動の進行 1 回で、除外した土台の画像を作り直す回数の上限
+const stage1RegenRounds = 3
+
+// autoRegenStage1: 土台の採用が最低枚数に足りず、除外した画像があれば、その分を作り直して判定し直す
+func (a *App) autoRegenStage1(t *Task) error {
+	w := a.ws
+	for round := 1; ; round++ {
+		acc, need, exc, pend := w.Stage1Counts()
+		if exc == 0 || acc >= need {
+			return nil
+		}
+		if round > stage1RegenRounds {
+			if pend > 0 {
+				return nil // 目視選別へ（その後に、もう一度押せば、また作り直す）
+			}
+			return Te("土台の画像を %d 回作り直しても、最低枚数 %d 枚に足りません（採用 %d 枚）。毎回同じパターンが除外されている可能性があります。除外ルールを見直してください。このまま学習する場合は、「学習」の画面から始めてください", stage1RegenRounds, need, acc)
+		}
+		t.Set(1, autoSteps, Tf("2/5 除外した土台の画像の作り直し（%d 回目、%d 枚）", round, exc))
+		w.Logf("自動の進行: 土台の採用 %d / 最低 %d 枚。除外した %d 枚を作り直します（%d 回目）", acc, need, exc, round)
+		if _, err := w.ResetRejectedStage1(); err != nil {
+			return err
+		}
+		py := a.stage1Python()
+		if py == "" {
+			return Te("Python が見つかりません")
+		}
+		if err := a.runSub(t, a.s1Task, "土台の作り直し", exc, func() error { return w.GenerateStage1(a.s1Task, py) }); err != nil || t.Cancelled() {
+			return err
+		}
+		if err := a.runSub(t, a.s1Task, "判定", 0, func() error { return w.AnalyzeNew(a.tagger, a.s1Task) }); err != nil || t.Cancelled() {
+			return err
+		}
+	}
+}
+
+// stage1Python: 土台の生成スクリプトを動かす Python（タグ付けの環境があれば、それを使う）
+func (a *App) stage1Python() string {
+	if a.tagger.HasVenv() {
+		return a.tagger.Python()
+	}
+	return findSystemPython()
 }
 
 // autoTrainBase: 土台の学習を始めて、終わるまで待ち、できた LoRA を土台に設定する
@@ -237,6 +309,9 @@ func (a *App) autoTrainBase(t *Task) error {
 			t.Set(2, autoSteps, Tf("3/5 土台の学習 %d / %d ステップ（残り %s）", tp.Step, tp.Total, tp.Remain))
 		}
 		time.Sleep(5 * time.Second)
+	}
+	if snap := a.colab.Snapshot(); w.P.Train.Backend == "colab" && snap.Phase == "stopped" && snap.RuntimeName == "" {
+		return Te("Colab の GPU の空き待ちをやめたため、土台の学習を始めませんでした。もう一度押すと、続きから進みます")
 	}
 	if snap := a.colab.Snapshot(); snap.Err != "" && w.P.Train.Backend == "colab" {
 		// 学習は終わり LoRA も回収できたが、終了の確認だけが通らなかった場合は、先へ進む（警告は Colab の画面に残る）

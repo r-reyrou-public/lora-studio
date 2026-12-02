@@ -121,7 +121,7 @@ func (a *App) applyAppearance() {
 
 func (a *App) saveSettings() {
 	if a.ws != nil {
-		a.set.LastProject = a.ws.P.Name
+		a.set.LastProject = filepath.Base(a.ws.Dir) // フォルダ名（プロジェクト名を変えても、次回開ける）
 	}
 	a.set.Root = a.root
 	if p := a.envP; p != nil && a.ws == nil {
@@ -182,7 +182,7 @@ func (a *App) run() error {
 			n++
 			a.watchWindow()
 			if n%5 == 0 && a.set.Theme == "system" && resolvePalette("system").Dark != a.pal.Dark {
-				a.applyAppearance()
+				a.later(a.applyAppearance) // 画面の色などは、画面の側で書き換える（描画との競合を避ける）
 			}
 			a.win.Invalidate() // 進捗の表示を更新
 		}

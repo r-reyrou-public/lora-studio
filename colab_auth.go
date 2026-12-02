@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -65,6 +66,8 @@ func LoadColabAuth() (ColabAuthStore, error) {
 	return st, err
 }
 
+var colabAuthFileMu sync.Mutex
+
 func SaveColabAuth(st ColabAuthStore) error {
 	p := colabAuthPath()
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -74,11 +77,27 @@ func SaveColabAuth(st ColabAuthStore) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	colabAuthFileMu.Lock() // 同時の保存で、一時ファイルの名前が衝突しないように
+	defer colabAuthFileMu.Unlock()
+	tf, err := os.CreateTemp(filepath.Dir(p), "auth-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmp := tf.Name()
+	if _, err := tf.Write(b); err != nil {
+		tf.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := tf.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func ClearColabTokens() error {
@@ -132,6 +151,7 @@ type ColabAuthenticator struct {
 	HTTP          *http.Client
 
 	mu        sync.Mutex
+	refreshMu sync.Mutex // トークンの更新（通信を含む）を 1 つずつにする。mu は短い読み書きだけに使う
 	adcToken  string
 	adcExpiry time.Time
 }
@@ -180,15 +200,25 @@ func (a *ColabAuthenticator) tokenADC(ctx context.Context) (string, error) {
 
 	cmd := exec.CommandContext(ctx, "gcloud", "auth", "application-default", "print-access-token")
 	hideWindow(cmd)
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr // 警告（標準エラー）が、トークンに混ざらないように分ける
+	out, err := cmd.Output()
 	if err != nil {
-		msg := strings.TrimSpace(string(out))
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(string(out))
+		}
 		if msg == "" {
 			msg = err.Error()
 		}
 		return "", Te("gcloud ADC からトークンを取得できません（事前に `gcloud auth application-default login` を実行するか、OAuth 2.0 ログインを使ってください）: %s", msg)
 	}
-	tok := strings.TrimSpace(string(out))
+	tok := ""
+	for _, ln := range strings.Split(string(out), "\n") { // 最後の空でない行がトークン
+		if l := strings.TrimSpace(ln); l != "" {
+			tok = l
+		}
+	}
 	if tok == "" {
 		return "", Te("gcloud ADC が空のトークンを返しました")
 	}
@@ -200,8 +230,8 @@ func (a *ColabAuthenticator) tokenADC(ctx context.Context) (string, error) {
 }
 
 func (a *ColabAuthenticator) tokenOAuth(ctx context.Context) (string, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
 
 	st, err := LoadColabAuth()
 	if err != nil {
@@ -422,11 +452,7 @@ func StartOAuthBrowserLoginWithHooks(ctx context.Context, clientID, clientSecret
 		if q.Get("state") != state {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("<html><body><h3>認証エラー: state が一致しません</h3></body></html>"))
-			select {
-			case ch <- cbResult{err: Te("OAuth state が一致しませんでした")}:
-			default:
-			}
-			return
+			return // 無関係なアクセスで、ログイン全体を失敗させない（正しい応答を待ち続ける）
 		}
 		if e := q.Get("error"); e != "" {
 			w.WriteHeader(http.StatusBadRequest)

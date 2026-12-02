@@ -24,8 +24,51 @@ var enDict = map[string]string{
 	"[チェック 3/3] 旧プロキシがまだ応答しています。止まるまで待ちます...":                                                    "[Check 3/3] The old proxy still responds. Waiting for it to stop...",
 	"注意: Colab の終了の確認に通らない項目がありましたが、学習の結果は回収できたので先へ進みます。Colab の画面で手動終了を確かめてください":                 "Warning: some Colab termination checks did not pass, but the training result was retrieved, so the run continues. Check manual termination on the Colab page",
 	"土台の LoRA が設定されていません。このまま生成すると、顔立ちが毎回変わります。先に土台の学習を終えて「土台に設定」するか、「土台から衣装入りまで自動で進める」を使ってください": "No base LoRA is set. Generating now would give a different face every time. Finish base training and use \"Set as base\", or use \"Run automatically from base to outfits\".",
-	"衣装を削除しました: %s":                  "Outfit deleted: %s",
-	"LoRA を一覧から外しました":                "Removed the LoRA from the list",
+	"衣装を削除しました: %s": "Outfit deleted: %s",
+	"%d 回目のやり直し（全 %d 回）: Colab ランタイムを要求しています（%s / %s / %s）...": "Retry %d of %d: requesting a Colab runtime (%s / %s / %s)...",
+	"GPU の空き待ち（「GPU の空き待ちをやめる」で中止できます）":                        "Waiting for a free GPU (press \"Stop waiting for a GPU\" to cancel)",
+	"このプロジェクトの作成を全部破棄（%s）":                                     "Discard all progress of this project (%s)",
+	"マスター画像と設定（特徴・衣装プロンプト・除外ルール・生成と学習の設定）だけを残し、生成した画像・判定の結果・学習済みの LoRA・ログを、すべて削除します。ComfyUI に配置した、このプロジェクトの LoRA も削除します。最初から作り直すときに使います。": "Keeps only the master image and the settings (features, outfit prompts, exclusion rules, generation and training settings) and deletes all generated images, judgments, trained LoRAs and logs. This project's LoRAs deployed to ComfyUI are deleted too. Use this to start over.",
+	"削除しています…": "Deleting…",
+	"全部破棄する…":  "Discard all…",
+	"プロジェクト内のファイル %d 個（%.1f MB）と、ComfyUI に配置した LoRA などのファイル %d 個を、完全に削除します。元に戻せません。よろしいですか？": "%d files in the project (%.1f MB) and %d LoRA-related files deployed to ComfyUI will be permanently deleted. This cannot be undone. Continue?",
+	"完全に削除する": "Delete permanently",
+	"生成・判定・自動の進行などの作業が実行中です。停止してから、もう一度押してください":                     "A task (generation, judging, automatic run, etc.) is running. Stop it and press again",
+	"Colab の学習が実行中です。停止してから、もう一度押してください":                            "Colab training is running. Stop it and press again",
+	"学習が実行中です。停止してから、もう一度押してください":                                   "Training is running. Stop it and press again",
+	"破棄の途中で止まりました: %s":                                              "Discarding stopped partway: %s",
+	"作成の途中の成果を、全部破棄しました（プロジェクト内 %d 個 / ComfyUI %d 個）":               "Discarded all progress (%d project files / %d ComfyUI files)",
+	"全部破棄しました（プロジェクト内のファイル %d 個・ComfyUI のファイル %d 個）。マスターと設定は残っています": "Discarded everything (%d project files, %d ComfyUI files). The master and settings are kept",
+	"ComfyUI の LoRA を削除できません: %w":                                   "Cannot delete the ComfyUI LoRA: %w",
+	"削除できません: %s: %w":                  "Cannot delete: %s: %w",
+	"プロジェクトのフォルダが見つかりません: %s":          "Project folder not found: %s",
+	"▼ カスタムモデルの指定（学習に使うモデルを、ここで入力します）": "▼ Custom model (enter the model to train on here)",
+	"1. アーキテクチャ（モデルの種類）:":              "1. Architecture (model type):",
+	"2. 学習に使うモデル:":                     "2. Model to train on:",
+	"モデル":                              "Model",
+	"Diffusers 形式のモデルのフォルダを選ぶ":         "Choose a Diffusers model folder",
+	"Hugging Face の「所有者/モデル名」を入力するか、右のフォルダのボタンで、ローカルの Diffusers 形式のフォルダ（model_index.json があるフォルダ）を選びます。画像生成用のチェックポイント（.safetensors 1 個）は使えません。": "Enter a Hugging Face \"owner/model\" name, or use the folder button to choose a local Diffusers folder (one containing model_index.json). A single-file image-generation checkpoint (.safetensors) cannot be used.",
+	"このモデルで保存":            "Save this model",
+	"学習に使うモデルを保存しました: %s": "Saved the training model: %s",
+	"ベースモデル: %s（選んだ学習モデルで決まります。別のモデルを使うときは、上で「カスタム指定（任意モデル）」を選んでください）":                 "Base model: %s (set by the selected training model. To use another model, choose \"Custom (Any model)\" above)",
+	"ベースモデル: %s（上の「カスタムモデルの指定」で変えられます）":                                                "Base model: %s (change it under \"Custom model\" above)",
+	"まだ、学習に使うモデルが指定されていません":                                                            "No training model has been specified yet",
+	"Hugging Face のモデル名は「所有者/モデル名」の形です（例: circlestone-labs/Anima-Base-v1.0-Diffusers）": "A Hugging Face model name has the form \"owner/model\" (e.g. circlestone-labs/Anima-Base-v1.0-Diffusers)",
+	"Colab では、この PC のフォルダは読めません。Hugging Face のモデル名を入力するか、学習の実行先を「ローカル」にしてください":         "Colab cannot read folders on this PC. Enter a Hugging Face model name, or set the training destination to Local",
+	"このフォルダには model_index.json がありません。Diffusers 形式のモデルのフォルダを選んでください":                   "This folder has no model_index.json. Choose a Diffusers model folder",
+	"%v（%d 回やり直しても、空きがありませんでした。時間をおくか、別の GPU を選んでください）":                                "%v (still no capacity after %d retries. Try again later or choose another GPU)",
+	"GPU に空きが無いとき、やり直す回数:":                                                             "Retries when no GPU is available:",
+	"やり直す間隔:":         "Retry interval:",
+	"やり直さない":          "No retry",
+	"3 回":             "3 times",
+	"6 回":             "6 times",
+	"12 回":            "12 times",
+	"24 回":            "24 times",
+	"2 分":             "2 min",
+	"5 分":             "5 min",
+	"10 分":            "10 min",
+	"15 分":            "15 min",
+	"LoRA を一覧から外しました": "Removed the LoRA from the list",
 	"除外ルールを削除しました: %s":               "Exclusion rule deleted: %s",
 	"監視中: %s（開始から %s、学習ログの最終更新は %s）": "Watching: %s (%s since start, training log last updated %s)",
 	"学習の準備: %d / %d 件 完了（%s）":        "Training preparation: %d / %d done (%s)",
@@ -938,6 +981,64 @@ func init() {
 		"利用予定の生成モデルを設定しました: %s（構造ブロック数は自動検出できませんでした）":                                  "Set target model: %s (block count could not be auto-detected)",
 		"%d ブロック用に変換":    "%d-block remap",
 		"変換しました: %s（%s）": "Converted: %s (%s)",
+	} {
+		enDict[k] = v
+	}
+}
+
+// 土台の画像の目視選別と、除外した分の作り直し
+func init() {
+	for k, v := range map[string]string{
+		"土台の画像は目視選別しない（自動除外にかからなかったものを、そのまま採用する）": "Do not visually review base images (accept everything not auto-excluded)",
+		"土台の画像: 採用 %d / 最低 %d 枚　除外 %d　未選別 %d":     "Base images: accepted %d / minimum %d   excluded %d   not reviewed %d",
+		"（「目視選別」で選別してください）":                       " (review them on the Visual review page)",
+		"（足りない分は「除外した土台の画像を作り直す」で作り直せます）":         " (use \"Regenerate excluded base images\" to make up the shortfall)",
+		"除外した土台の画像を作り直す（%d 枚）":                    "Regenerate excluded base images (%d)",
+		"自動の進行が実行中です。止めてから操作してください":               "The automatic run is in progress. Stop it first.",
+		"土台の作業が実行中です":                             "A base-image task is running.",
+		"エラー: Python が見つかりません":                    "Error: Python was not found.",
+		"土台の作り直し": "Regenerating base images",
+		"土台の作り直しを停止しました。「前回の続きから生成する」で続けられます":                                "Stopped regenerating base images. Use \"Continue from last time\" to resume.",
+		"除外した土台の画像 %d 枚を作り直しました（採用 %d / 最低 %d、除外 %d、未選別 %d）。「目視選別」で選別してください": "Regenerated %d excluded base images (accepted %d / minimum %d, excluded %d, not reviewed %d). Review them on the Visual review page.",
+		"除外した土台の画像 %d 枚を、作り直すために削除しました":                                      "Deleted %d excluded base images so they can be regenerated.",
+		"採用済みの土台の画像 %d 枚を、目視選別の待ちに戻しました":                                     "Moved %d accepted base images back to the review queue.",
+		"採用済みの土台の画像を選別し直す（%d 枚）":                                             "Review accepted base images again (%d)",
+		"土台の画像（土台の採用 %d / 最低 %d 枚）":                                          "Base image (base accepted %d / minimum %d)",
+		"土台の画像が最低枚数に足りません（採用 %d / 最低 %d 枚、除外 %d 枚）。除外した分を作り直してください。":         "Not enough base images (accepted %d / minimum %d, excluded %d). Regenerate the excluded ones.",
+		"判定待ちの画像はありません。":                                                     "No images are waiting for review.",
+		"土台の画像の目視選別待ち":                                                       "Waiting for visual review of base images",
+		"土台の画像 %d 枚の目視選別を待っています（採用 %d / 最低 %d 枚）。「目視選別」で選別してから、もう一度「自動で進める」を押してください（除外した分は作り直します）": "Waiting for visual review of %d base images (accepted %d / minimum %d). Review them, then press the automatic run again (excluded images are regenerated).",
+		"土台の画像を目視選別する設定のときは、土台の判定のあとで止まります。選別してから、もう一度押すと、除外した分を作り直して（最低枚数に足りるまで）、学習へ進みます。":        "When base images are reviewed visually, the run stops after judging them. After reviewing, press it again: excluded images are regenerated (until the minimum is reached) and training starts.",
+		"2/5 除外した土台の画像の作り直し（%d 回目、%d 枚）":                                           "2/5 Regenerating excluded base images (round %d, %d images)",
+		"自動の進行: 土台の採用 %d / 最低 %d 枚。除外した %d 枚を作り直します（%d 回目）":                        "Automatic run: base accepted %d / minimum %d. Regenerating %d excluded images (round %d).",
+		"土台の画像を %d 回作り直しても、最低枚数 %d 枚に足りません（採用 %d 枚）。除外ルールを見直すか、「生成と判定」から作り直してください": "Base images are still below the minimum of %[2]d after %[1]d regeneration rounds (accepted %[3]d). Review the exclusion rules, or regenerate from the Generate page.",
+	} {
+		if _, dup := enDict[k]; !dup {
+			enDict[k] = v
+		}
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"GPU の空き待ちをやめる":   "Stop waiting for a GPU",
+		"GPU の空き待ちをやめました": "Stopped waiting for a GPU.",
+		"GPU の空き待ちをやめます":  "Stopping the wait for a GPU",
+		"GPU の空き待ち・確保を中止しました（ランタイムは作成されていないため、終了の処理は不要です）":        "Stopped waiting for / requesting a GPU (no runtime was created, so no shutdown is needed).",
+		"Colab の GPU の空き待ちをやめたため、土台の学習を始めませんでした。もう一度押すと、続きから進みます": "Base training did not start because waiting for a Colab GPU was stopped. Press again to continue.",
+	} {
+		enDict[k] = v
+	}
+}
+
+func init() {
+	for k, v := range map[string]string{
+		"標準 RAM": "standard RAM",
+		"ハイメモリ":  "High-RAM",
+		"%s（%s）に空きがありません（%s には、ほかのメモリの種類がありません）": "No %s (%s) available (%s has no other memory type).",
+		"%s（%s）に空きがありません。%s（%s）を確かめます...":        "No %s (%s) available. Checking %s (%s)...",
+		"%s（%s）を確保しました": "Got %s (%s).",
+		"%s（%s）に空きがありません。%s に、%d 回目のやり直し（全 %d 回、%s の順に確かめます）を行います。待つのをやめるときは「GPU の空き待ちをやめる」を押してください（「学習」または「Colab」の画面）": "No %[1]s (%[2]s) available. Retry %[4]d of %[5]d will run at %[3]s (checking %[6]s). To stop waiting, press \"Stop waiting for a GPU\" (Training or Colab page)",
 	} {
 		enDict[k] = v
 	}

@@ -23,6 +23,15 @@ const animaBaseBlocks = 28
 
 var blockIdxRe = regexp.MustCompile(`\.blocks\.(\d+)\.`)
 
+// ditBlockMatch: DiT のブロックのキーなら、ブロック番号を含む一致を返す。別の系統（llm_adapter など）の
+// 「blocks.N」は、付け替えの対象にしない
+func ditBlockMatch(k string) []string {
+	if strings.Contains(k, "llm_adapter") {
+		return nil
+	}
+	return blockIdxRe.FindStringSubmatch(k)
+}
+
 // CheckpointBlocks: safetensors のヘッダーだけを読んで、DiT のブロック数を数える（重みは、読み込まない）
 func CheckpointBlocks(path string) (int, error) {
 	f, err := os.Open(path)
@@ -60,13 +69,20 @@ var ckptCache struct {
 }
 
 type ckptEntry struct {
-	mt time.Time
-	sz int64
-	b  int
+	mt  time.Time
+	sz  int64
+	b   int
+	chk time.Time // 最後にファイルを調べた時刻
 }
 
 // BlocksCached: ヘッダーを読んだ結果を、ファイルが変わるまで使い回す
 func BlocksCached(path string) int {
+	ckptCache.Lock()
+	if e, ok := ckptCache.m[path]; ok && time.Since(e.chk) < 3*time.Second { // 画面の描画のたびに、ファイルを調べない
+		ckptCache.Unlock()
+		return e.b
+	}
+	ckptCache.Unlock()
 	st, err := os.Stat(path)
 	if err != nil {
 		return 0
@@ -74,6 +90,8 @@ func BlocksCached(path string) int {
 	ckptCache.Lock()
 	defer ckptCache.Unlock()
 	if e, ok := ckptCache.m[path]; ok && e.mt.Equal(st.ModTime()) && e.sz == st.Size() {
+		e.chk = time.Now()
+		ckptCache.m[path] = e
 		return e.b
 	}
 	b, err := CheckpointBlocks(path)
@@ -83,7 +101,7 @@ func BlocksCached(path string) int {
 	if ckptCache.m == nil {
 		ckptCache.m = map[string]ckptEntry{}
 	}
-	ckptCache.m[path] = ckptEntry{st.ModTime(), st.Size(), b}
+	ckptCache.m[path] = ckptEntry{st.ModTime(), st.Size(), b, time.Now()}
 	return b
 }
 
@@ -134,7 +152,7 @@ func LoraBlocks(path string) int {
 	}
 	max := -1
 	for k := range h {
-		if m := blockIdxRe.FindStringSubmatch(k); m != nil {
+		if m := ditBlockMatch(k); m != nil {
 			if i, err := strconv.Atoi(m[1]); err == nil && i > max {
 				max = i
 			}
@@ -172,7 +190,7 @@ func BlocksCachedWith(path string, fn func(string) int) int {
 	if ckptCache.m == nil {
 		ckptCache.m = map[string]ckptEntry{}
 	}
-	ckptCache.m[key] = ckptEntry{st.ModTime(), st.Size(), b}
+	ckptCache.m[key] = ckptEntry{st.ModTime(), st.Size(), b, time.Now()}
 	return b
 }
 

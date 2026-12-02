@@ -477,6 +477,11 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 		}
 		for i := 0; i < plan[name]; i++ {
 			seed++
+			w.mu.Lock()
+			for w.S.Images[Tf("s%d_%s_%d.png", stage, slug(name), seed)] != nil { // 前回と同じ番号なら、既存の画像を上書きしてしまう
+				seed++
+			}
+			w.mu.Unlock()
 			g := GenJob{Outfit: name, OutfitText: strings.TrimSpace(text), Seed: seed, Loras: loras}
 			// 髪型のバリエーション（髪色・瞳は固定のまま、髪型だけを変える）
 			if hs := w.P.Gen.HairStyles; len(hs) > 0 && rnd.Intn(100) >= w.P.Gen.BaseStylePct {
@@ -551,6 +556,14 @@ func (w *Workspace) GenerateOutfits(c *Comfy, n int, loras []LoraSel, stage int,
 			t.Set(done, len(all), Tf("生成中 %d / %d", done, len(all)))
 			break
 		}
+		if t.Cancelled() { // 取り消したジョブを、ComfyUI に残さない（残ると、画像が出力され、次の生成が待たされる）
+			c.Cancel(id)
+			w.mu.Lock()
+			if im := w.S.Images[base]; im != nil && im.Status == "queued" {
+				delete(w.S.Images, base)
+			}
+			w.mu.Unlock()
+		}
 	}
 	_ = w.Save()
 	return nil
@@ -608,8 +621,14 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 			break
 		}
 		tags := res[paths[i]]
+		if msg := tagError(tags); msg != "" { // 壊れた画像など。タグなしの「合格候補」にしない（判定を飛ばし、未判定のまま残す）
+			w.Logf("タグ付けに失敗したため、判定を飛ばしました: %s（%s）", im.File, msg)
+			t.Set(len(todo)+i+1, n2, Tf("判定中 %d / %d", i+1, len(todo)))
+			continue
+		}
 		m, merr := Analyze(paths[i], w.P, tags)
 		if merr != nil {
+			w.Logf("画像の測定に失敗しました（測定なしで判定します）: %s（%v）", im.File, merr)
 			m = nil
 		}
 		v := Evaluate(w.P, tags, m)
@@ -622,8 +641,8 @@ func (w *Workspace) AnalyzeNew(tg *TaggerEnv, t *Task) error {
 		w.mu.Lock()
 		im.Tags = keep
 		im.Status, im.Rule = v.Status, v.Rule
-		if im.Stage == 1 && (v.Status == StPending || v.Status == StReview) {
-			im.Status = StAccepted // 土台の画像は、目視選別を通さず採用（自動除外にかかったものだけ外す）
+		if im.Stage == 1 && (v.Status == StPending || v.Status == StReview) && w.stage1SkipsReview(im) {
+			im.Status = StAccepted // マスター原本と、目視選別をしない設定の土台は、そのまま採用（自動除外にかかったものだけ外す）
 		}
 		if m != nil && m.Note != "" {
 			im.Measure = m.Note
@@ -662,6 +681,7 @@ func (w *Workspace) moveImage(im *ImgState, folder string) {
 		return
 	}
 	if err := os.Rename(old, dst); err != nil {
+		go w.Logf("画像を移せませんでした（%s → %s）: %v", im.File, folder, err)
 		return
 	}
 	im.Rel = dstRel
@@ -757,8 +777,8 @@ func (w *Workspace) RestoreAuto(key string) {
 	w.moveImage(im, "generated")
 	w.mu.Lock()
 	im.Status = StPending
-	if im.Stage == 1 {
-		im.Status = StAccepted // 土台の画像は、目視選別を通さない
+	if im.Stage == 1 && w.stage1SkipsReview(im) {
+		im.Status = StAccepted // マスター原本と、目視選別をしない設定の土台は、そのまま採用
 	}
 	w.mu.Unlock()
 	w.rebuildOrder()
@@ -767,6 +787,13 @@ func (w *Workspace) RestoreAuto(key string) {
 // DeleteAutoRejected: 自動除外された画像を、画像とキャプションのファイルごと削除する。
 // 記録は「削除済み」として残す（土台の画像を取り込み直したり、作り直したりしないため）
 func (w *Workspace) DeleteAutoRejected(key string) error {
+	if err := w.deleteAutoRejectedNoSave(key); err != nil {
+		return err
+	}
+	return w.Save()
+}
+
+func (w *Workspace) deleteAutoRejectedNoSave(key string) error {
 	w.mu.Lock()
 	im := w.S.Images[key]
 	if im == nil || im.Status != StAutoRejected {
@@ -788,7 +815,7 @@ func (w *Workspace) DeleteAutoRejected(key string) error {
 	im.Rel = ""
 	im.Tags = nil
 	w.mu.Unlock()
-	return w.Save()
+	return nil
 }
 
 // DeleteAllAutoRejected: 自動除外された画像をすべて削除する。削除した枚数を返す
@@ -803,12 +830,13 @@ func (w *Workspace) DeleteAllAutoRejected() (int, error) {
 	w.mu.Unlock()
 	n := 0
 	for _, k := range keys {
-		if err := w.DeleteAutoRejected(k); err != nil {
+		if err := w.deleteAutoRejectedNoSave(k); err != nil {
+			_ = w.Save()
 			return n, err
 		}
 		n++
 	}
-	return n, nil
+	return n, w.Save() // 保存は最後に 1 回（1 枚ごとに state.json を書き直さない）
 }
 
 const masterOrigFile = "s1_00_master_original.png"
@@ -956,7 +984,7 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 				return
 			case <-tk.C:
 				if t.Cancelled() {
-					_ = cmd.Process.Kill()
+					killTree(cmd)
 					return
 				}
 			}
@@ -969,7 +997,10 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 	for {
 		n, err := so.Read(buf)
 		if n > 0 {
-			acc += string(buf[:n])
+			acc += strings.ReplaceAll(string(buf[:n]), "\r", "\n") // CR だけで進み具合を出すものも、行に分ける
+			if len(acc) > 1<<20 {                                  // 改行の無い出力で、際限なく伸びないように
+				acc = acc[len(acc)-4096:]
+			}
 			lines := strings.Split(acc, "\n")
 			acc = lines[len(lines)-1]
 			for _, l := range lines[:len(lines)-1] {
@@ -1001,7 +1032,7 @@ func (w *Workspace) GenerateStage1(t *Task, py string) error {
 			break
 		}
 		if t.Cancelled() {
-			_ = cmd.Process.Kill()
+			killTree(cmd)
 			break
 		}
 	}
@@ -1033,17 +1064,35 @@ func (w *Workspace) ImportStage1() error {
 	}
 	imgDir := w.path("stage1", "images")
 	os.MkdirAll(imgDir, 0o755)
+	// 画像のコピーは、ロックの外で行う（コピーの間、画面が止まらないように）
+	var todo []string
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	for _, f := range files {
-		base := "s1_" + filepath.Base(f)
-		if _, ok := w.S.Images[base]; ok {
-			continue
+		if _, ok := w.S.Images["s1_"+filepath.Base(f)]; !ok {
+			todo = append(todo, f)
 		}
+	}
+	w.mu.Unlock()
+	for _, f := range todo {
+		base := "s1_" + filepath.Base(f)
 		if err := copyFile(f, filepath.Join(imgDir, base)); err != nil {
 			return err
 		}
-		w.S.Images[base] = &ImgState{File: base, Outfit: "stage1", Status: "new", Stage: 1, Rel: "stage1/images/" + base}
+		w.mu.Lock()
+		if _, ok := w.S.Images[base]; !ok {
+			w.S.Images[base] = &ImgState{File: base, Outfit: "stage1", Status: "new", Stage: 1, Rel: "stage1/images/" + base}
+		}
+		w.mu.Unlock()
 	}
 	return nil
+}
+
+// tagError: タグ付けが失敗した画像に付く「error:…」のキーがあれば、その内容を返す
+func tagError(tags map[string]float64) string {
+	for k := range tags {
+		if strings.HasPrefix(k, "error:") {
+			return strings.TrimPrefix(k, "error:")
+		}
+	}
+	return ""
 }
