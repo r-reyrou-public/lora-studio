@@ -1399,6 +1399,9 @@ func (m *ColabManager) emitTrainChunkLines(text string) string {
 	text = strings.ReplaceAll(text, "\r", "\n")
 	parts := strings.Split(text, "\n")
 	carry := parts[len(parts)-1]
+	if len(carry) > 64<<10 { // 改行のない出力が続いても、持ち越しが際限なく増えないようにする
+		carry = carry[len(carry)-(64<<10):]
+	}
 	for _, ln := range parts[:len(parts)-1] {
 		ln = strings.TrimSpace(ln)
 		if ln == "" {

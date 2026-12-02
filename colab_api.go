@@ -814,8 +814,8 @@ func (j *JupyterClient) ReadFileRange(ctx context.Context, remotePath string, of
 			return nil, offset, false, rerr
 		}
 		return b, offset + int64(len(b)), false, nil
-	case http.StatusOK:
-		b, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	case http.StatusOK: // Range を無視して全体を返す相手。offset 以降を 16MB まで読むため、offset 分を余分に読む
+		b, rerr := io.ReadAll(io.LimitReader(resp.Body, offset+16<<20))
 		if rerr != nil {
 			return nil, offset, false, rerr
 		}

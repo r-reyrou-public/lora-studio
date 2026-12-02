@@ -18,6 +18,8 @@
 - Freeze diagnostics: if a frame takes over 8 seconds, all goroutine stacks are written to `crash.log`. 画面が 8 秒以上固まったら、内部の状態を crash.log に記録します。
 
 ### Colab fixes / Colab の修正
+- **Log fetch / ログ取得**: when the server ignored the Range header and the log passed 16 MB, it was cut off and could be re-written as a duplicate; now read correctly. A line with no newline can no longer grow the carry-over without limit (64 KB cap) / Range を無視する相手でログが 16MB を超えると、途中で切れて重複して書かれることがあった問題と、改行のない出力で持ち越しが増え続ける問題を修正
+- **UI refresh / 画面更新**: a panic in the 1-second refresh task is now logged / 1 秒ごとの更新処理のパニックを記録
 - **Overnight Colab run produced nothing**: the runner was looked for only under `/content` (API runtimes use `/`), and the kernel was deleted right after launch so the runtime looked idle. The runner is now located by search, the kernel is kept alive with a periodic keep-alive, and an unreachable/vanished runtime fails the job instead of waiting forever. 学習ランナーが起動せず、朝まで何も起きなかった不具合。
 - **Dependency install failed** (`scipy` had no wheel for Colab's Python): installs prefer binary wheels and retry with only the failing packages relaxed. 依存パッケージのインストールの失敗。
 - **Termination check 3/3 failed** because the old proxy kept answering for a few seconds after deletion: it now waits for the proxy to stop; the automatic run continues when the LoRA was already retrieved. 終了の 3 重チェックが早すぎる判定で未合格になり、自動の進行が止まった不具合。

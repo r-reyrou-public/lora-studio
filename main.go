@@ -177,6 +177,7 @@ func (a *App) run() error {
 	tick := time.NewTicker(1 * time.Second)
 	defer tick.Stop()
 	go func() {
+		defer handlePanic()
 		n := 0
 		for range tick.C {
 			n++
